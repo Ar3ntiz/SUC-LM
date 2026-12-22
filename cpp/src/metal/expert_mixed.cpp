@@ -38,6 +38,11 @@ std::string layout_key(const Suc1File& f, const TensorDesc& t) {
   const Json& p = t.has_residual() ? (*t.params)["base"] : *t.params;
   const bool rot = param_bool(p, "rotate", false);
   std::string k;
+  if (t.representation_type == "lrb") {   // lrb_layout: (rank, paths, rotate_in, shape)
+    const ArrayRecord& u = t.array("u_sign");
+    return "lrb|" + std::to_string(p["rank"].as_uint()) + "|" + std::to_string(u.shape.empty() ? 0 : u.shape[0]) + "|" +
+           std::to_string(param_bool(p, "rotate_in", false));
+  }
   if (t.representation_type == "tcq") {   // suc_switch._layout of a tcq tensor: (kv, k, L, V, T, code, gain, mu, sd)
     k = "tcq|" + TcqLayout::from_params(p, t.shape.at(1), t.name).key + "|" +
         std::to_string(rot && param_bool(p, "rotate_in", true)) + std::to_string(rot && param_bool(p, "rotate_out", false));
@@ -232,7 +237,8 @@ ExpertStack ExpertStack::from_file(Context& ctx, const MappedFile& mf, const std
       native.push_back(e);
       continue;
     }
-    if (t->representation_type != "vq" && t->representation_type != "additive" && t->representation_type != "tcq")
+    if (t->representation_type != "vq" && t->representation_type != "additive" && t->representation_type != "tcq" &&
+        t->representation_type != "lrb")
       throw FormatError(n + ": expert representation '" + t->representation_type + "' has no expert-stack kernel");
     const std::string k = layout_key(f, *t);
     if (!by_key.count(k)) key_order.push_back(k);
@@ -243,6 +249,10 @@ ExpertStack ExpertStack::from_file(Context& ctx, const MappedFile& mf, const std
   std::sort(groups.begin(), groups.end());   // as switch_from_encodings: sorted member lists
   S.native_ = native.size();
   const bool uniform = groups.size() + (native.empty() ? 0 : 1) == 1;
+  if (!uniform)
+    for (const std::string& k : key_order)
+      if (k.rfind("lrb|", 0) == 0)
+        throw FormatError(prefix + "." + proj + ": lrb experts inside a mixed-codec stack are not supported");
   auto slots_for = [&](const std::vector<std::size_t>& members) {
     std::vector<int64_t> s(E, rows == Rows::All ? int64_t(members[0]) : int64_t(-1));
     for (std::size_t e : members) s[e] = int64_t(e);

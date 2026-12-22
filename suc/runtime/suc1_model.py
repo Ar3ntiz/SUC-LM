@@ -147,7 +147,7 @@ def load_suc1_model(path: str | Path, *, group: bool = False, fuse: bool = False
                 raise ValueError(f"{name}: only vq / additive / tcq / mxfp4 tensors can be skipped (streamed), "
                                  f"got {rep}")
             continue
-        if rep in ("vq", "additive", "tcq", "mxfp4"):
+        if rep in ("vq", "additive", "tcq", "mxfp4", "lrb"):
             suc_names.setdefault(_layer_of(name), []).append(name)
             continue
         if is_table(name):                    # memory-mapped lookup tables / hash buffers (model.attach_suc1)
@@ -184,8 +184,8 @@ def load_suc1_model(path: str | Path, *, group: bool = False, fuse: bool = False
         _set_module(model, name, _affine_module(sm, name, dt, cls))
     reports = []
     for layer in sorted(suc_names):           # one block's codes in flight at a time
-        enc = {n: (sm.encoded(n) if sm.descriptor(n)["representation_type"] == "mxfp4" else sm.encoded_packed(n))
-               for n in suc_names[layer]}
+        enc = {n: (sm.encoded(n) if sm.descriptor(n)["representation_type"] in ("mxfp4", "lrb")
+                   else sm.encoded_packed(n)) for n in suc_names[layer]}
         reports.append(convert_to_compressed(model, enc, group=False))
         del enc
         if log is not None:
@@ -229,8 +229,8 @@ def estimate_resident_bytes(sm: SucModel, *, affine_modules: bool = False, dtype
         if is_table(name):
             tables += int(d["compressed_size"])
             continue
-        if rep == "mxfp4":                     # native codes + E8M0 scales, resident as stored
-            codes += int(d["compressed_size"])
+        if rep in ("mxfp4", "lrb"):            # native codes + E8M0 scales / lrb sign words + fp16 h, g, l, as stored
+            codes += int(d["compressed_size"]) + (4 * int(d["shape"][1]) if d["params"].get("rotate_in") else 0)
             continue
         if rep in ("vq", "additive", "tcq"):
             p = d["params"].get("base", d["params"]) if d["residual_type"] != "none" else d["params"]

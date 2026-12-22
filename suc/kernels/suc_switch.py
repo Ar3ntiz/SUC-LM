@@ -693,14 +693,19 @@ def switch_from_encodings(encodings: list[Encoded], bias: mx.array | None = None
     (suc.quant.codecs.MXFP4Native) form one suc.kernels.mxfp4.MXFP4SwitchLinear (sub-)stack."""
     from suc.kernels.mxfp4 import MXFP4SwitchLinear
 
+    from suc.kernels.lrb_matmul import LrbSwitchLinear, is_lrb, lrb_layout
+
     def build(encs: list[Encoded], bias=None):
         if encs[0].codec == "mxfp4":
             return MXFP4SwitchLinear.from_encodings(encs, bias=bias)
+        if is_lrb(encs[0]):
+            return LrbSwitchLinear(encs, bias=bias)
         return SucSwitchLinear.from_encodings(encs, bias=bias)
 
     groups: dict[tuple, list[int]] = {}
     for i, e in enumerate(encodings):
-        key = ("mxfp4",) if e.codec == "mxfp4" else _layout(e.base() if _is_residual(e) else e)
+        key = ("mxfp4",) if e.codec == "mxfp4" else lrb_layout(e) if is_lrb(e) else \
+            _layout(e.base() if _is_residual(e) else e)
         groups.setdefault(key, []).append(i)
     if len(groups) == 1:
         return build(encodings, bias=bias)

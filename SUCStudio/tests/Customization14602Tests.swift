@@ -47,6 +47,7 @@ import Foundation
         precondition(market.count==1 && market[0].unavailable)
         do{_ = try PackageMarketplace.decode(Data(#"{"plugins":[{"name":"escape","source":"../x"}]}"#.utf8),root:root);preconditionFailure("Marketplace traversal allowed")}catch{}
         let helper=URL(fileURLWithPath:CommandLine.arguments[1])
+        precondition(StudioStore.commandHelper?.path == helper.path, "Expected real command helper in the test bundle")
         let output=try await HookCommandRunner().run("/usr/bin/python3 -c 'import json,sys; v=json.load(sys.stdin); print(v[\"prompt\"]); print(\"diagnostic\",file=sys.stderr)'",input:Data(#"{"prompt":"received JSON"}"#.utf8),root:root,environment:[:],timeout:10,helper:helper)
         precondition(output.0.contains("received JSON") && output.1.contains("diagnostic") && output.2==0)
         let start=Date()

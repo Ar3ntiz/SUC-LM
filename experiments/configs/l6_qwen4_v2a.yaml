@@ -1,0 +1,46 @@
+# LittleBit L6 option A (owner 2026-12-14) on Qwen4-35B-A3B: scales-only e2e on QAT corpus v2 (owner mix; branch
+# littlebit-corpus-v2, 20261214T182241Z_l2_qat_corpus_v2_qwen4) from the end of l6_qwen4_e2e2 (same block encodings).
+# ~1.5 M tokens in the owner's shares: 586 + 4 held-out rows of len2048 (EN / IT / code / math / logic / chat, shuffled
+# together; 1.20 M tokens), 14 extended-reasoning rows of 16384 and 2 long-context rows of 32768, both cut into
+# 4096-token windows, 2 per step (229 k + 66 k tokens; context capped at 4 k in training). Owner decision 2026-12-15:
+# 8192 windows swapped (memprobe 20261215T134120Z: one 8192 window per step peaked at 140 GB on the 128 GB Studio,
+# 1060 s/step = 7.7 tok/s vs 30 tok/s for 4 x 2048; 16 k / 32 k rows OOM).
+# One pass = 147 + 28 + 8 = 183 steps of 8192 tokens, shuffled. Teacher targets rebuilt for the v2 rows (one per
+# bucket). KL rows unchanged (v1 corpus rows 516-531) so KL stays comparable; lr 3e-4, hidden weight 1, factored path.
+name: l6_qwen4_v2a
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Users/username/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+  role: target
+qat:
+  codec: {kind: lrb, bpw: 1.0, paths: 2, rotation: itq, itq_iters: 50}
+  role_codecs:
+    attn_q: {kind: tcq, k: 2, code: 3inst, V: 2, L: 16, rotate_out: false}
+    linattn_z: {kind: tcq, k: 2, code: 3inst, V: 2, L: 16, rotate_out: false}
+  corpus_dir: /Users/username/Projects/SUC-LM-lb-corpus-v2/experiments/artifacts/qat_corpus/l2_qat_corpus_v2_qwen4/len2048
+  kl_corpus_dir: experiments/artifacts/qat_corpus/l6_qat_corpus_v1_qwen4
+  kl_offset: 516
+  e2e_extra:
+    - {corpus_dir: /Users/username/Projects/SUC-LM-lb-corpus-v2/experiments/artifacts/qat_corpus/l2_qat_corpus_v2_qwen4/len16384, rows: 14, window: 4096}
+    - {corpus_dir: /Users/username/Projects/SUC-LM-lb-corpus-v2/experiments/artifacts/qat_corpus/l2_qat_corpus_v2_qwen4/len32768, rows: 2, window: 4096}
+  corpus_rows: 590
+  work_dir: experiments/artifacts/qat_work
+  stages: [e2e]
+  init_blocks: experiments/artifacts/qat_work/l6_qwen4_e2e2_final
+  keep_work: true
+  e2e_teacher: targets
+  targets_top_k: 256
+  targets_hidden_blocks: [9, 19, 29, 39]
+  engine: {group_size: 1, epochs: 1, micro_batch: 1, grad_accum: 4, lr: 1.0e-4, grad_checkpoint: false, eval_rows: 4,
+           log_every: 8, ckpt_minutes: 20, e2e_steps: 183, e2e_lr: 3.0e-4, e2e_hidden_weight: 1, e2e_micro_batch: 4,
+           e2e_grad_accum: 1, warmup_frac: 0.03, e2e_grad_checkpoint: true, e2e_factored_experts: true}
+  eval_fp: false
+  eval_untrained: false
+  ppl_max_tokens: 65568                # 32 windows x 2049 = the documented BF16 reference 7.644 (65 536 scored tokens)
+  kl_sequences: 16
+  kl_tokens: 512
+  cost_models:
+    - experiments/configs/l2_cost_models/qwen3.8_flash_next_177b.json

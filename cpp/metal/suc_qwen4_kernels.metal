@@ -41,16 +41,19 @@ inline float q4_sigmoid_f(float x) {
     float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
     return x < 0.0f ? y : 1.0f - y;
 }
-inline float q4_log1p(float x) {   // MLX utils.h log1p
+// nn.softplus = logaddexp(x, 0) (MLX LogAddExp + utils.h log1p). nn.softplus is mx.compile'd: MLX's JIT-compiled kernel
+// evaluates LogAddExp's metal::exp / metal::log as the fast variants (measured on the real Qwen4-35B-A3B A_log / dt_bias:
+// precise:: differs from Python in ~2/3 of the heads by 1 ulp of g; fast:: matches every head, 2026-12-13).
+inline float q4_log1p(float x) {
     float xp1 = 1.0f + x;
     if (xp1 == metal::numeric_limits<float>::max()) return metal::numeric_limits<float>::max();
     if (xp1 == 1.0f) return x;
-    return x * (metal::precise::log(xp1) / (xp1 - 1.0f));
+    return x * (metal::fast::log(xp1) / (xp1 - 1.0f));
 }
-inline float q4_softplus(float x) {   // nn.softplus = logaddexp(x, 0) (MLX LogAddExp)
+inline float q4_softplus(float x) {
     float maxval = metal::max(x, 0.0f), minval = metal::min(x, 0.0f);
     return (minval == -INFINITY || maxval == INFINITY) ? maxval
-                                                       : maxval + q4_log1p(metal::precise::exp(minval - maxval));
+                                                       : maxval + q4_log1p(metal::fast::exp(minval - maxval));
 }
 
 // ---------------------------------------------------------------------------------------------- RMSNorm variants
@@ -583,8 +586,12 @@ template <typename T, int D, int TPG, int FB>
 // suc_sdpa_vector / suc_sdpa_2pass_1 (MLX sdpa_vector.h, MIT License) with MLX's bool-mask branch: key i is skipped
 // unless use_key = (nb == 0 || i >= nb · ratio || sel[i / ratio]) (the QSA block selection; the incomplete tail is always
 // visible). nb = 0 is the unmasked kernel. Pass 2 of the two-pass variant is suc_sdpa_2pass_2.
+// Launched with BN · BD = 1,024 threads per threadgroup: max_total_threads_per_threadgroup(1024) makes the compiler
+// keep the register budget of a 1,024-thread threadgroup (without it the float / D = 256 instance compiled to an
+// 832-thread limit on M1 Ultra, so the 1,024-thread launch had undefined results: --dtype f32 diverged from the first
+// full-attention layer; M3 and the bfloat instances already allowed 1,024).
 template <typename T, int D, int V>
-[[kernel]] void q4_sdpa_vector_sel(
+[[kernel, max_total_threads_per_threadgroup(1024)]] void q4_sdpa_vector_sel(
     const device T* queries [[buffer(0)]],
     const device T* keys [[buffer(1)]],
     const device T* values [[buffer(2)]],

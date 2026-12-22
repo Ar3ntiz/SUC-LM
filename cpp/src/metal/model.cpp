@@ -37,6 +37,8 @@ struct Pool {
 std::string I(long v) { return std::to_string(v); }
 
 constexpr int kTgFloats = 8192 - 64;   // rotation.TG_FLOATS (as in metal.cpp)
+// optimistic streamed decode when $SUC_STREAM_OPTIMISTIC is unset (docs/optimization/OPTIMISTIC_DECODE_ALL_MODELS.md)
+constexpr bool kQwen3MoeOptimisticDefault = true;   // owner 2026-12-19: comparison-round cost <= 1 % accepted
 
 std::string join(std::initializer_list<std::string> xs) {
   std::string s;
@@ -160,7 +162,7 @@ Matrix load_matrix(Context& ctx, const MappedFile& mf, const TensorDesc& t, bool
   m.out = t.shape[0];
   m.in = t.shape[1];
   const std::string& rep = t.representation_type;
-  if (rep == "vq" || rep == "additive" || rep == "tcq") {
+  if (rep == "vq" || rep == "additive" || rep == "tcq" || rep == "lrb") {
     if (!allow_suc) throw FormatError(t.name + ": SUC codes cannot serve an embedding gather");
     m.kind = Matrix::Suc;
     m.lin = std::make_unique<Linear>(Linear::from_file(ctx, mf, t));
@@ -262,6 +264,10 @@ struct Model::Impl {
   // finished parts, next streamed layer per layer (-1), prediction scratch for prefetch
   MTL::CommandBuffer* cur_cb = nullptr;
   double split_gpu_s = 0.0;
+  std::unique_ptr<PipelinedSync> psync;   // streamed decode: pipelined host syncs (nullptr: SUC_STREAM_PIPELINE=0)
+  // optimistic streamed decode (suc/expert_stream.hpp): one-row steps only; no layer state (every layer's input is
+  // hs[l], the K / V cache rows are per position)
+  OptimisticDecode od;
   std::vector<int> next_moe;
   MoeScratch pred_scratch;
   BufPtr pred_eidx, pred_scores;
@@ -755,21 +761,38 @@ struct Model::Impl {
   // One command buffer's work: n tokens at positions pos.. (read from the token buffer), logits / argmax of the last
   // lrows rows; next_tok: the argmax goes to tok[pos + n] (pipelined generation) instead of amax.
   // enc / cur_cb are replaced at every streamed sparse layer (split_command_buffer).
-  void encode_chunk(MTL::ComputeCommandEncoder*& enc, std::size_t pos, std::size_t n, std::size_t lrows, bool next_tok);
+  // l0 / l1: only layers [l0, l1) (the gather when l0 = 0, the logits when l1 = layers; optimistic decode segments).
+  void encode_chunk(MTL::ComputeCommandEncoder*& enc, std::size_t pos, std::size_t n, std::size_t lrows, bool next_tok,
+                    std::size_t l0 = 0, std::size_t l1 = SIZE_MAX);
+  // One optimistic decode step (one row at pos); returns after it completed.
+  void step_optimistic(std::size_t pos, std::size_t lrows, bool next_tok) {
+    const std::size_t K = cfg.top_k;
+    std::vector<char> streamed(cfg.layers, 0);
+    for (std::size_t l = 0; l < cfg.layers; ++l) streamed[l] = layers[l].moe && layers[l].moe->streamed();
+    od.step(*ctx, *opt.expert_stream, streamed,
+            [&](MTL::CommandBuffer* cb, MTL::ComputeCommandEncoder*& enc, std::size_t l0, std::size_t l1) {
+              cur_cb = cb;
+              encode_chunk(enc, pos, 1, lrows, next_tok, l0, l1);
+            },
+            [&](std::size_t l, const uint32_t* ids) { layers[l].moe->stream_in(ids, K); }, {}, &split_gpu_s);
+  }
 };
 
 void Model::Impl::encode_chunk(MTL::ComputeCommandEncoder*& enc, std::size_t pos, std::size_t n, std::size_t lrows,
-                               bool next_tok) {
+                               bool next_tok, std::size_t l0, std::size_t l1) {
   Impl& m = *this;
   const ModelConfig& c = m.cfg;
   const std::size_t H = c.hidden, D = c.head_dim, KD = c.kv_heads * D, F = c.intermediate, a = m.as();
   auto B = [](const BufPtr& b, std::size_t off = 0) { return BufRef{b.get(), off}; };
   const std::size_t hl = n * H * a;   // one layer slot of hs (n rows)
 
-  m.gather(enc, B(m.tok, pos * 4), B(m.hs), n);
-  barrier(enc);
+  l1 = std::min(l1, c.layers);
+  if (l0 == 0) {
+    m.gather(enc, B(m.tok, pos * 4), B(m.hs), n);
+    barrier(enc);
+  }
   const std::size_t kv_layer = m.opt.max_context * KD * a;
-  for (std::size_t l = 0; l < c.layers; ++l) {
+  for (std::size_t l = l0; l < l1; ++l) {
     const Impl::Layer& L = m.layers[l];
     const BufRef h = B(m.hs, l * hl), hout = B(m.hs, (l + 1) * hl);
     const BufRef kc = B(m.kcache, l * kv_layer), vc = B(m.vcache, l * kv_layer);
@@ -802,6 +825,16 @@ void Model::Impl::encode_chunk(MTL::ComputeCommandEncoder*& enc, std::size_t pos
       const std::size_t K = c.top_k;
       if (s.eidx_b < n * K * 4) s.eidx = m.ctx->new_buffer(s.eidx_b = n * K * 4);
       if (s.scores_b < n * K * a) s.scores = m.ctx->new_buffer(s.scores_b = n * K * a);
+      if (m.od.active()) {   // optimistic: routing kept per layer, residency checked on the GPU (no host sync)
+        const BufRef ei = m.od.eidx(l);
+        L.moe->encode_route(*m.ctx, enc, B(m.xn), ei, B(s.scores), n, s);
+        m.od.encode_miss_check(*m.ctx, enc, l, L.moe->stream()->resident_flags(L.moe->stream_layer()));
+        L.moe->encode_experts(*m.ctx, enc, B(m.xn), ei, B(s.scores), db, n, s);
+        barrier(enc);
+        m.elementwise(enc, "suc_add", B(m.hmid), B(m.db), hout, n * H);
+        barrier(enc);
+        continue;
+      }
       L.moe->encode_route(*m.ctx, enc, B(m.xn), B(s.eidx), B(s.scores), n, s);
       const MoeBlock* nxt = (m.next_moe[l] >= 0 && L.moe->stream()->options().prefetch)
                                 ? m.layers[std::size_t(m.next_moe[l])].moe.get() : nullptr;
@@ -813,9 +846,16 @@ void Model::Impl::encode_chunk(MTL::ComputeCommandEncoder*& enc, std::size_t pos
         }
         nxt->encode_route(*m.ctx, enc, B(m.xn), B(m.pred_eidx), B(m.pred_scores), n, m.pred_scratch);
       }
-      split_command_buffer(*m.ctx, m.cur_cb, enc, &m.split_gpu_s);
-      L.moe->stream_in(static_cast<const uint32_t*>(s.eidx->contents()), n * K);
-      if (nxt) nxt->stream_prefetch(static_cast<const uint32_t*>(m.pred_eidx->contents()), n * K);
+      auto host = [&m, &L, &s, nxt, n, K]() {
+        L.moe->stream_in(static_cast<const uint32_t*>(s.eidx->contents()), n * K);
+        if (nxt) nxt->stream_prefetch(static_cast<const uint32_t*>(m.pred_eidx->contents()), n * K);
+      };
+      if (m.psync) {
+        m.psync->split(m.cur_cb, enc, host, &m.split_gpu_s);
+      } else {
+        split_command_buffer(*m.ctx, m.cur_cb, enc, &m.split_gpu_s);
+        host();
+      }
       L.moe->encode_experts(*m.ctx, enc, B(m.xn), B(s.eidx), B(s.scores), db, n, s);
     } else if (L.moe) {   // Qwen3MoeSparseMoeBlock: plain RMSNorm (no SUC group reads it), then router + experts
       m.rms(enc, B(m.hmid), L.post_norm, B(m.xn), n, H);
@@ -834,7 +874,7 @@ void Model::Impl::encode_chunk(MTL::ComputeCommandEncoder*& enc, std::size_t pos
     m.elementwise(enc, "suc_add", B(m.hmid), B(m.db), hout, n * H);
     barrier(enc);
   }
-  if (lrows) {
+  if (lrows && l1 == c.layers) {
     const std::size_t first = n - lrows;   // the last lrows rows
     m.rms(enc, B(m.hs, c.layers * hl + first * H * a), m.final_norm, B(m.xn), lrows, H);
     barrier(enc);
@@ -910,6 +950,9 @@ Model::Model(Context& ctx, const MappedFile& mf, const ModelOptions& opt) : p_(s
     }
     opt.expert_stream->finalize();
     if (opt.expert_stream->min_max_distinct() < c.top_k) fail("expert stream: fewer unpinned slots than top_k");
+    if (stream_pipeline_enabled()) m.psync = std::make_unique<PipelinedSync>(ctx);
+    // default auto for this graph (docs/optimization/OPTIMISTIC_DECODE_ALL_MODELS.md: +62 % at 8G, -0.1 % at 4G)
+    m.od.configure(ctx, c.layers, c.top_k, m.psync != nullptr, kQwen3MoeOptimisticDefault, "qwen3_moe");
   }
 
   // MLX conventions: rms eps as float; rope base passed as std::log2(float base); attention scale head_dim ** -0.5
@@ -982,21 +1025,42 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& tokens, Logits
     std::memcpy(static_cast<uint32_t*>(m.tok->contents()) + pos, tokens.data() + s0, n * 4);
 
     const auto t_enc = std::chrono::steady_clock::now();
+    const bool use_opt = n == 1 && m.od.enabled() && m.od.pick();
+    if (use_opt) {
+      m.split_gpu_s = 0.0;
+      m.step_optimistic(pos, lrows, false);
+      m.encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.gpu_s = m.split_gpu_s;
+      m.od.record(true, m.encode_s);
+      m.pos += n;
+      m.rows = n;
+      m.logit_rows = lrows;
+      const auto* am = static_cast<const uint32_t*>(m.amax->contents());
+      out.insert(out.end(), am, am + lrows);
+      continue;
+    }
     MTL::CommandBuffer* cb = m.ctx->queue()->commandBuffer();
     MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
     m.cur_cb = cb;
     m.split_gpu_s = 0.0;
     m.encode_chunk(enc, pos, n, lrows, false);
     cb = m.cur_cb;
-    enc->endEncoding();
-    m.encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
-    cb->commit();
-    cb->waitUntilCompleted();
+    if (m.psync && m.psync->pending()) {
+      m.encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.psync->finish(cb, enc, &m.split_gpu_s);
+    } else {
+      enc->endEncoding();
+      m.encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      cb->commit();
+      cb->waitUntilCompleted();
+    }
     if (cb->status() != MTL::CommandBufferStatusCompleted) {
       auto* e = cb->error();
       fail("command buffer failed: " + std::string(e ? e->localizedDescription()->utf8String() : "?"));
     }
     m.gpu_s = m.split_gpu_s + cb->GPUEndTime() - cb->GPUStartTime();
+    if (n == 1 && m.od.enabled())
+      m.od.record(false, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count());
     m.pos += n;
     m.rows = n;
     m.logit_rows = lrows;
@@ -1044,8 +1108,10 @@ std::vector<uint32_t> Model::generate(uint32_t first, std::size_t steps, std::si
   auto* tok = static_cast<uint32_t*>(m.tok->contents());
   tok[m.pos] = first;
   struct InFlight {
-    MTL::CommandBuffer* cb;
+    MTL::CommandBuffer* cb;   // nullptr: an optimistic step (already completed; GPU time in gpu)
     std::size_t pos;
+    bool opt = false;
+    double gpu = 0.0;
   };
   std::vector<InFlight> q;
   std::vector<uint32_t> out;
@@ -1058,18 +1124,23 @@ std::vector<uint32_t> Model::generate(uint32_t first, std::size_t steps, std::si
   auto retire = [&]() {
     InFlight f = q.front();
     q.erase(q.begin());
-    f.cb->waitUntilCompleted();
-    if (f.cb->status() != MTL::CommandBufferStatusCompleted) {
-      auto* e = f.cb->error();
-      fail("command buffer failed: " + std::string(e ? e->localizedDescription()->utf8String() : "?"));
+    if (f.cb) {
+      f.cb->waitUntilCompleted();
+      if (f.cb->status() != MTL::CommandBufferStatusCompleted) {
+        auto* e = f.cb->error();
+        fail("command buffer failed: " + std::string(e ? e->localizedDescription()->utf8String() : "?"));
+      }
+      f.gpu = f.cb->GPUEndTime() - f.cb->GPUStartTime();
     }
     const auto now = std::chrono::steady_clock::now();
     if (stats) {
-      stats->gpu_ms.push_back(1e3 * (f.cb->GPUEndTime() - f.cb->GPUStartTime()));
+      stats->gpu_ms.push_back(1e3 * f.gpu);
       stats->step_ms.push_back(1e3 * std::chrono::duration<double>(now - t_prev).count());
     }
+    // streamed decode runs one step per call (depth 1): the step's wall time is the call's
+    if (m.od.enabled()) m.od.record(f.opt, std::chrono::duration<double>(now - t_prev).count());
     t_prev = now;
-    f.cb->release();
+    if (f.cb) f.cb->release();
     if (!stopped) {
       const uint32_t t = tok[f.pos + 1];
       out.push_back(t);
@@ -1088,16 +1159,28 @@ std::vector<uint32_t> Model::generate(uint32_t first, std::size_t steps, std::si
     if (next_pos < start + steps && !stopped && q.size() < depth) {
       Pool pool;
       const auto te = std::chrono::steady_clock::now();
+      if (m.od.enabled() && m.od.pick()) {   // optimistic streamed step (synchronous)
+        m.split_gpu_s = 0.0;
+        m.step_optimistic(next_pos, 1, true);   // argmax -> tok[next_pos + 1]
+        if (stats) stats->encode_ms.push_back(1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count());
+        q.push_back({nullptr, next_pos, true, m.split_gpu_s});
+        ++next_pos;
+        continue;
+      }
       MTL::CommandBuffer* cb = m.ctx->queue()->commandBuffer();
       MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
       m.cur_cb = cb;
       m.encode_chunk(enc, next_pos, 1, 1, true);   // argmax -> tok[next_pos + 1]
       cb = m.cur_cb;   // the last part (streamed layers commit and wait for the parts before it)
       cb->retain();
-      enc->endEncoding();
-      cb->commit();
+      if (m.psync && m.psync->pending()) {
+        m.psync->finish(cb, enc, &m.split_gpu_s, false);
+      } else {
+        enc->endEncoding();
+        cb->commit();
+      }
       if (stats) stats->encode_ms.push_back(1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count());
-      q.push_back({cb, next_pos});
+      q.push_back({cb, next_pos, false, 0.0});
       ++next_pos;
       continue;
     }
@@ -1169,6 +1252,9 @@ std::size_t Model::other_projections() const {
   for (const auto& L : p_->layers) n += L.moe ? 4 : 7;   // sparse layers: q, k, v, o (experts: moe_layers())
   return n - suc_projections();
 }
+uint64_t Model::optimistic_steps() const { return p_->od.steps(); }
+uint64_t Model::optimistic_replays() const { return p_->od.replays(); }
+
 std::size_t Model::moe_layers() const {
   std::size_t n = 0;
   for (const auto& L : p_->layers) n += L.moe != nullptr;

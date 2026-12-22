@@ -103,6 +103,10 @@ class Context {
   // SUC_TCQ_REUSE=0/1 overrides this for reproducible A/B runs.
   void set_tcq_reuse_default(bool enabled) { tcq_reuse_default_ = enabled; }
   bool tcq_reuse() const;
+  // lrb kernel choices (= suc.kernels.lrb_matmul._vec_rows / mma_min_batch, autotune.lrb_choice): rows per simdgroup
+  // of the vec / tg kernels for batch tile bt and MODE, and the batch from which lrb_matmul_metal takes the mma path.
+  int lrb_vec_rows(int bt, int mode) const;
+  int lrb_mma_min_batch() const;
 
   // Resolved choices (= vq_matmul.resolve_codebook_in / mma_min_batch, rotation.block_config).
   std::string codebook_in(int m) const;                // "device" | "threadgroup"
@@ -260,6 +264,26 @@ struct Workspace {
   std::size_t xr_bytes = 0, y32_bytes = 0, y32b_bytes = 0;
 };
 
+// Code layout of a low-rank binary tensor (representation lrb, docs/format.md §5.6; suc.kernels.lrb_matmul): P = np
+// paths of rank `rank`, padded to rp = 32 · ceil(rank / 32) sign bits per u row.
+struct LrbLayout {
+  std::size_t np = 0, rank = 0, rp = 0, in = 0, out = 0;
+  std::size_t wr() const { return rp / 32; }
+  bool operator==(const LrbLayout& o) const {
+    return np == o.np && rank == o.rank && rp == o.rp && in == o.in && out == o.out;
+  }
+};
+enum class LrbKind { Tg, Mma, Mma2 };
+// One stage launch of lrb_matmul._stage over n_tiles tiles of nb rows: stage 1 t = (x ⊙ g) S_Vtᵀ ⊙ l (bits = vt_sign,
+// sc = g, post = l), stage 2 y = (t S_Uᵀ) ⊙ h (bits = u_sign, sc = post = h). variant 0 = suc_lrb_<kind> (one
+// matrix), 1 = suc_lrb_switch_<kind> (dense (E, ...) stacks, tile t through expert eidx[t]), 2 = suc_lrb_switch_<kind>_tab
+// (per-expert element offsets eoff (E, 3) ulong of bits / sc / post; ~0 = empty slot). mode = the vec MODE (tg only).
+void encode_lrb_stage(Context& ctx, MTL::ComputeCommandEncoder* enc, LrbKind kind, int stage, const LrbLayout& L,
+                      BufRef x, Act xa, BufRef bits, BufRef sc, BufRef post, BufRef y, Act ya, std::size_t nb, int mode,
+                      std::size_t n_tiles = 1, int variant = 0, BufRef eidx = {}, BufRef eoff = {});
+// vec MODE of lrb_matmul.vec_mode: 1 for 16-bit activations, 0 for float32
+inline int lrb_mode(Act a) { return a == Act::F32 ? 0 : 1; }
+
 // Host arrays of one layer (tests, synthetic benchmarks); uploaded (copied) by Linear::from_host.
 struct HostLayer {
   std::size_t out = 0, in = 0, M = 1, K = 0, G = 0;
@@ -309,6 +333,12 @@ class Linear {
   unsigned bits() const { return bits_; }
   bool tcq() const { return tcq_; }
   const TcqLayout& tcq_layout() const { return tcq_l_; }
+  // Low-rank binary (lrb, = suc.kernels.lrb_matmul.LrbLinear): u_sign / vt_sign / h / g / l read zero-copy from the
+  // mapping, the lrb_matmul_metal plan ("rec" one-launch decode, "tg" chunks of 8 rows, "mma2" / "mma" from
+  // Context::lrb_mma_min_batch() rows), t in Workspace::y32. No rotation (rotate_in is refused), no residual, no
+  // fusion; one stage.
+  bool lrb() const { return lrb_; }
+  const LrbLayout& lrb_layout() const { return lrb_l_; }
   bool rotate_in() const { return seed_in_.has_value(); }
   bool rotate_out() const { return seed_out_.has_value(); }
   bool has_residual() const { return n_csr_ > 0 || n_cols_ > 0; }
@@ -364,6 +394,9 @@ class Linear {
                        std::size_t B, Act act, bool exact = false) const;
   void encode_kernel_exact(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef y, std::size_t B, Act x_act,
                            Act y_act) const;
+  // lrb_matmul_metal(path="auto") of the lrb layout: y (B, out) in y_act from x (B, in) in x_act; t in ws.y32.
+  void encode_lrb(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef y, std::size_t B, Act x_act,
+                  Act y_act, Workspace& ws, Path path) const;
 
   std::string name_;
   std::size_t out_ = 0, in_ = 0, M_ = 1, K_ = 0, G_ = 0, words_ = 0;
@@ -374,6 +407,10 @@ class Linear {
   bool tcq_ = false;
   TcqLayout tcq_l_;
   BufPtr tcq_cst_;
+  // lrb: the five arrays of the file (zero-copy)
+  bool lrb_ = false;
+  LrbLayout lrb_l_;
+  BufRef lu_, lvt_, lh_, lg_, ll_;
   std::optional<uint64_t> seed_in_, seed_out_;
   BufPtr signs_in_, signs_out_, hm_in_, hm_out_;
   // residual

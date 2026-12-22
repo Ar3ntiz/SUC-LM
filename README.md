@@ -4,7 +4,8 @@
 Apple GPU executes directly from the codes — never rebuilding the FP16 weights.**
 
 **Goal:** run large models on Macs with less unified memory than they normally need. Achieved so far: Qwen3-8B in
-4.5 GB (8–16 GB Macs), Qwen3.8-27B and Qwen3-30B-A3B in ≈ 17 GB (24–32 GB Macs), and 177–313 B-parameter MoE models
+4.5 GB (8–16 GB Macs), Qwen3.8-27B and Qwen3-30B-A3B in ≈ 17 GB (24–32 GB Macs), Qwen4-35B-A3B in
+13–22 GB, and 177–313 B-parameter MoE models
 (Qwen3.8-Flash-Next, DeepSeek-V4-Flash, GLM-5.3-Flash, 350–630 GB in BF16) in 74–107 GB on a single 128-GB Mac, at
 decode speeds close to llama.cpp / ds4. Compressing the models needs a Mac Studio with an Ultra chip and ≥ 128 GB
 (M1 Ultra or later: M2, M3 … M5 Ultra); every number here comes from an M1 Ultra 128 GB, the oldest of them.
@@ -13,7 +14,7 @@ Italian: [README-IT.md](README-IT.md) · Specification: [docs/spec.md](docs/spec
 [docs/compression_report.md](docs/compression_report.md) · C++ runtime: [cpp/README.md](cpp/README.md) · macOS app:
 [SUCStudio/](SUCStudio/README.md) | LLM Models: [https://huggingface.co/Ar3ntiz](https://huggingface.co/Ar3ntiz)
 
-## Results (Mac Studio M1 Ultra, batch 1, status 19 October 2026)
+## Results (Mac Studio M1 Ultra, batch 1, status 22 December 2026)
 
 Every number comes from a result JSON (`experiments/results/`, kept in the private working repository and cited by file name) listed in
 [docs/compression_report.md](docs/compression_report.md) §1 and [runtime evidence](docs/optimization/FINAL_QUALIFICATION_1.4.7.md). Protocols are specified per table; unchanged cells retain their earlier measurements. Qwen3-0.6B was measured on an
@@ -31,14 +32,17 @@ existing WikiText-2 test measurement.
 | Qwen3-8B | dense | 8.2 B | 16.38 | 4.32 | 4.22 | 3.8× | 4.63 | 0.050 | 0.902 | 9.72 → 9.99 |
 | Qwen3.8-27B (side8) | dense | 26.9 B | 53.79 | 16.36 | 4.87 | 3.3× | 16.75 | 0.023 | 0.949 | 7.05 → 7.15 |
 | Qwen3-30B-A3B | MoE | 30.5 B | 61.06 | 15.93 | 4.17 | 3.8× | 17.11 | 0.065 | 0.894 | 8.70 → 9.14 |
+| Qwen4-35B-A3B (side8) | MoE | 55.5 B | 111.04 | 31.49 | 4.54 | 3.5× | 22.22 ¹ | 0.061 | 0.910 | 7.54 → 7.59 |
+| Qwen4-35B-A3B (tcq22_e8) | MoE | 55.5 B | 111.04 | 22.24 | 3.20 | 5.0× | 12.72 ¹ | 0.212 | 0.832 | 7.64 → 7.77 ⁷ |
 | Qwen3.8-Flash-Next (side8) | MoE | 176.9 B | 353.89 | 96.32 | 4.35 | 3.7× | 73.82 ¹ | 0.060 | 0.915 | 4.70 → 4.70 |
 | DeepSeek-V4-Flash (tcq) | MoE | 284.3 B | 568.75 ² | 96.82 | 2.72 | 5.9× | 102.57 | 0.235 | 0.826 | 4.78 → 5.59 |
 | GLM-5.3-Flash (tcq) | MoE | 313.3 B | 626.65 ² | 99.00 | 2.53 | 6.3× | 106.59 | 0.304 | 0.796 | 3.27 → 4.27 |
 
 bpp = file bits / all parameters, every overhead included (codebooks, scales, residuals, embedding, head, metadata).
-¹ The 4-bit n-gram tables (26.9 GB) are read from the file row by row, not kept in GPU memory. ² DeepSeek and GLM are
+¹ The 4-bit n-gram tables (26.9 GB; Qwen4: 10.9 GB) are read from the file row by row, not kept in GPU memory. ² DeepSeek and GLM are
 published already low-precision (FP8 + MXFP4: 166.88 GB; FP8: 328.33 GB); against those files SUC1 is 1.7× and
-3.3× smaller. All files run fully in memory; the higher-quality DeepSeek file that streams experts from SSD is in
+3.3× smaller. ⁷ PPL on the first 32 WikiText-2 test windows of 2,048
+tokens, not the full test set. All files run fully in memory; the higher-quality DeepSeek file that streams experts from SSD is in
 table 3.
 
 ### Table 2 — Speed of the SUC C++ runtime
@@ -52,6 +56,8 @@ tokens of the same long text. TTFT = prompt processing + first token.
 | Qwen3-8B | 76.3 | 128 · 0.11 s | 304 · 6.8 s | 231 | 106 · 308 s | 42.5 |
 | Qwen3.8-27B (side8) | 25.3 | 43 · 0.35 s | 93 · 22.0 s | 83 | 59 · 558 s | 20.6 |
 | Qwen3-30B-A3B | 82.4 | 199 · 0.08 s | 367 · 5.6 s | 243 | 101 · 324 s | 37.6 |
+| Qwen4-35B-A3B (side8) | 53.9 | 91 · 0.16 s | 658 · 3.1 s | 610 | 589 · 55.6 s | 46.5 |
+| Qwen4-35B-A3B (tcq22_e8) | 45.5 | 72 · 0.20 s | 633 · 3.3 s | 588 | 570 · 57.5 s | 39.9 |
 | Qwen3.8-Flash-Next (side8) | 28.3 | 55 · 0.27 s | 366 · 5.6 s | 343 | 219 · 150 s | 29.7 |
 | DeepSeek-V4-Flash (tcq) | 24.0 | 46 · 0.30 s | 182 · 11.3 s | 173 | 142 · 231 s | 13.7 |
 | GLM-5.3-Flash (tcq) | 22.2 | 35 · 0.41 s | 128 · 16.1 s | 113 | 97 · 339 s | 13.2 |
@@ -64,7 +70,7 @@ report §1c). Decode is bit-identical to the Python runtime.
 Same machine. KL on the same positions and reference as table 1. Decode and short-prompt prefill on the same prompt.
 *Long prefill*: SUC at 32k tokens on the shared long text; ds4 / llama.cpp / LM Studio = median over the hard-suite
 prompts of 4k–31k tokens (a different prompt set: indicative). *Hard suite*: 120 graded questions (math, knowledge,
-reasoning, long context), same prompts for every system; Qwen3.8 side8: chunk 64, 19 October 2026 evaluation ([source](docs/optimization/QWEN_CHUNK_QUALIFICATION.md)).
+reasoning, long context), same prompts for every system; Qwen3.8 side8: chunk 64, 19 October 2026 evaluation ([source](docs/optimization/QWEN_CHUNK_QUALIFICATION.md)); Qwen4: chunk 64 (side8) and 1024 (tcq22_e8), 18 December 2026 ([source](docs/optimization/QWEN4_CHUNK_QUALIFICATION.md)).
 
 | Model | System | File GB | KL | Decode tok/s | Prefill tok/s · TTFT, short | Prefill tok/s · TTFT, 2k | Long prefill tok/s | Hard suite /120 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -83,6 +89,8 @@ reasoning, long context), same prompts for every system; Qwen3.8 side8: chunk 64
 | | GGUF Q4_K_M, LM Studio | 18.56 | 0.039 | 93.6 | 192 · 0.07 s | 1,455 · 1.4 s | — | — |
 | | GGUF Q8_0, LM Studio | 32.48 | 0.006 | 79.9 | 146 · 0.09 s | 1,642 · 1.2 s | — | — |
 | | MLX 4-bit, mlx-lm ³ | 17.2 | 0.081 | 74.8 | 753 (128 tok) | — · 1.5 s | — | — |
+| Qwen4-35B-A3B | **SUC1 side8** (chunk 64) | 31.49 | 0.061 | 53.9 | 91 · 0.16 s | 658 · 3.1 s | 589 | 105 |
+| | **SUC1 tcq22_e8** | 22.24 | 0.212 | 45.5 | 72 · 0.20 s | 633 · 3.3 s | 570 | 98 |
 | Qwen3.8-Flash-Next | **SUC1 side8** (chunk 64) | 96.32 | 0.060 | 28.3 | 55 · 0.27 s | 366 · 5.6 s | 219 | 100 |
 | | GGUF Q4, ds4 ⁵ | 177.28 | 0.061 | 33.6 | 47 · 0.31 s | — | 558 | 99 |
 | DeepSeek-V4-Flash | **SUC1 tcq** | 96.82 | 0.235 | 24.0 | 46 · 0.30 s | 182 · 11.3 s | 142 | 103 |
@@ -250,6 +258,8 @@ Hugging Face cache (`~/.cache/huggingface/hub`, or `$HF_HOME/hub`) and writes th
 | Qwen3-8B | `compress_qwen3_8b_final.yaml` | [`Qwen/Qwen3-8B`](https://huggingface.co/Qwen/Qwen3-8B) | `b968826d` |
 | Qwen3.8-27B | `compress_qwen3.8_27b_side8.yaml` | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | `1d4bf0f2` |
 | Qwen3-30B-A3B | `compress_qwen3_30b_a3b_final.yaml` | [`Qwen/Qwen3-30B-A3B`](https://huggingface.co/Qwen/Qwen3-30B-A3B) | `ad44e777` |
+| Qwen4-35B-A3B (side8) | `compress_qwen4_35b_a3b_side8.yaml` | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `c93e56b8` |
+| Qwen4-35B-A3B (tcq22_e8) | `compress_qwen4_35b_a3b_tcq22_e8.yaml`, then row-scale training `l6t_qwen4_tcq22e8_scales.yaml` | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | `c93e56b8` |
 | Qwen3.8-Flash-Next | `compress_qwen3.8_flash_next_side8.yaml` | [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | `de4b8e4d` |
 | DeepSeek-V4-Flash | `compress_deepseek_v4_flash_tcq.yaml` | [`deepseek-ai/DeepSeek-V4-Flash-0731`](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | `7872f01b` |
 | GLM-5.3-Flash | `compress_glm5.3_flash_tcq.yaml` | [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash) | `eb9eb208` |
@@ -294,8 +304,9 @@ Answer evals and speed benchmarks of a SUC1 file (`suc eval`, `suc perf`): [docs
 ## 7. SUC Studio (macOS app)
 
 [SUC Studio](SUCStudio/README.md) is a native macOS app (Apple Silicon, macOS 15+) built on the same C++ engine:
-a local chat client and server for SUC1 models. Installer: `SUCStudio/dist/SUC-Studio-<version>-arm64.pkg` (local
-build, ad-hoc signed, no Developer ID); guide: [SUCStudio/USAGE.md](SUCStudio/USAGE.md); history:
+a local chat client and server for SUC1 models. Installer: `SUC-Studio-<version>-universal.pkg` from
+[GitHub Releases](https://github.com/Ar3ntiz/SUC-LM/releases) (ad-hoc signed, no Developer ID; local builds go to
+`SUCStudio/dist/`); guide: [SUCStudio/USAGE.md](SUCStudio/USAGE.md); history:
 `SUCStudio/dist/CHANGELOG.md`.
 
 - **Models:** in Settings pick the `.suc1` file and its `tokenizer.json` (preselected when it sits next to the model).

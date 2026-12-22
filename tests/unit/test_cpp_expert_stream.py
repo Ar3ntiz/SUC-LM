@@ -190,3 +190,56 @@ def test_streamed_decode_speed_close_to_resident(moe_files, tmp_path):
     print(f"decode ms/token: resident {resident:.3f}, streamed {streamed:.3f} ({layers} MoE layers, "
           f"hit rate {st['hit_rate']:.3f})")
     assert streamed <= 1.5 * resident + 1.0 * layers, (resident, streamed)
+
+
+OPT_MODES = (("1", "0"), ("3", "0"), ("auto", "0"), ("3", "1"), ("1", "1"))
+
+
+@pytest.mark.parametrize("variant", ["per_expert", "cols"])
+def test_qwen3_moe_optimistic_decode_bit_identical(moe_files, variant, tmp_path, monkeypatch):
+    """Optimistic streamed decode on qwen3_moe (SUC_STREAM_OPTIMISTIC: segments of layers without host syncs,
+    residency checked on the GPU, re-run from the first missed layer; OptimisticDecode in suc/expert_stream.hpp) =
+    resident: logits, hidden states and tokens of the one-row forward path (token prefill + per-step outputs), and the
+    tokens of the pipelined generate path, with one slot more than top-k per layer; also with every streamed layer
+    forced to miss once per step (SUC_STREAM_FORCE_MISS=1). Unset = this graph's default: auto (owner 2026-12-19),
+    same tokens as resident; "0" and SUC_STREAM_PIPELINE=1 run plain / pipelined syncs."""
+    f = moe_files[variant]
+    prompt = PROMPT + [11, 250, 3, 64, 128, 77, 401, 9]
+    steps = 48   # auto: 16 plain warm-up calls, then the ABBA round (24 calls, 12 optimistic)
+    resident = _run(f, tmp_path, "--prefill", "token", prompt=prompt, steps=steps)
+    ref_gen = _run(f, tmp_path, prompt=prompt, steps=steps, rows=False)[0]
+    assert ref_gen == resident[0]
+    slot, layers = _slot_bytes(f, tmp_path)
+    k = 2 if variant == "per_expert" else 4
+    budget = str(layers * (k + 1) * slot)
+    for seg, force in OPT_MODES:
+        monkeypatch.setenv("SUC_STREAM_OPTIMISTIC", seg)
+        monkeypatch.setenv("SUC_STREAM_FORCE_MISS", force)
+        got = _run(f, tmp_path, "--prefill", "token", "--expert-budget", budget, prompt=prompt, steps=steps)
+        _same(resident, got)
+        rec = got[3]
+        assert rec["optimistic_steps"] >= (12 if seg == "auto" else steps - 1), (seg, force, rec["optimistic_steps"])
+        assert rec["expert_streaming"]["misses"] > 0, (seg, force)
+        if seg != "auto":   # auto runs only 12 optimistic steps, after warm-up: they may all hit
+            assert rec["optimistic_replays"] > 0, (seg, force)
+        if force == "1":
+            assert rec["optimistic_replays"] >= rec["optimistic_steps"], (seg, force)
+        gen = _run(f, tmp_path, "--expert-budget", budget, prompt=prompt, steps=steps, rows=False)
+        assert gen[0] == ref_gen, (seg, force)
+        assert gen[3]["optimistic_steps"] >= (12 if seg == "auto" else steps - 1), (seg, force)
+    monkeypatch.delenv("SUC_STREAM_FORCE_MISS", raising=False)
+    for env, on in (({}, True), ({"SUC_STREAM_OPTIMISTIC": "0"}, False), ({"SUC_STREAM_PIPELINE": "1"}, False)):
+        monkeypatch.delenv("SUC_STREAM_OPTIMISTIC", raising=False)
+        for kk, v in env.items():
+            monkeypatch.setenv(kk, v)
+        gen = _run(f, tmp_path, "--expert-budget", budget, prompt=prompt, steps=steps, rows=False)
+        assert gen[0] == ref_gen, env
+        assert (gen[3]["optimistic_steps"] >= 12) if on else (gen[3]["optimistic_steps"] == 0), env
+        if on:   # the default on the one-row forward path: logits / hidden states bit-identical too
+            got = _run(f, tmp_path, "--prefill", "token", "--expert-budget", budget, prompt=prompt, steps=steps)
+            _same(resident, got)
+            assert got[3]["optimistic_steps"] >= 12
+        monkeypatch.delenv("SUC_STREAM_PIPELINE", raising=False)
+    monkeypatch.setenv("SUC_STREAM_OPTIMISTIC", "auto")
+    monkeypatch.setenv("SUC_STREAM_PIPELINE", "1")
+    assert "exclusive" in _run(f, tmp_path, "--expert-budget", budget, prompt=prompt, steps=4, rows=False, ok=False)

@@ -103,14 +103,24 @@ int Qwen4Config::ple_index(std::size_t layer) const {
 
 bool Qwen4Config::is_qwen4(const Json& arch) {
   const Json* mt = arch.find("model_type");
-  return mt && mt->is_string() && (mt->as_string() == "qwen4_exp" || mt->as_string() == "qwen3_5");
+  return mt && mt->is_string() &&
+         (mt->as_string() == "qwen4_exp" || mt->as_string() == "qwen4_moe" || mt->as_string() == "qwen3_5");
+}
+
+double Qwen4Config::kv_bytes_per_token(double act_bytes) const {
+  double per_layer = 2.0 * double(kv_heads) * double(head_dim);
+  if (indexer && idx_ratio) per_layer += double(idx_dim) * (1.0 + 1.0 / double(idx_ratio));
+  double full = 0;
+  for (bool f : full_attention) full += f ? 1.0 : 0.0;
+  return full * per_layer * act_bytes + double(heads) * 4.0;
 }
 
 Qwen4Config Qwen4Config::from_architecture(const Json& arch) {
-  if (!is_qwen4(arch)) throw FormatError("architecture: model_type is not qwen4_exp / qwen3_5");
+  if (!is_qwen4(arch)) throw FormatError("architecture: model_type is not qwen4_exp / qwen4_moe / qwen3_5");
   const Json& a = text_config(arch);
   Qwen4Config c;
-  c.dense = arch.find("model_type")->as_string() == "qwen3_5";
+  c.family = arch.find("model_type")->as_string();   // qwen4_moe = the qwen4_exp structure (docs/arch/qwen4_moe.md)
+  c.dense = c.family == "qwen3_5";
   c.hidden = get_size(a, "hidden_size");
   c.layers = get_size(a, "num_hidden_layers");
   c.heads = get_size(a, "num_attention_heads");
@@ -315,6 +325,10 @@ struct Qwen4Model::Impl {
   // finished parts, prediction buffers for prefetch
   MTL::CommandBuffer* cur_cb = nullptr;
   double split_gpu_s = 0.0;
+  std::unique_ptr<PipelinedSync> psync;   // streamed decode: pipelined host syncs (nullptr: SUC_STREAM_PIPELINE=0)
+  // Optimistic streamed decode (OptimisticDecode, suc/expert_stream.hpp): default auto for this graph (round 5,
+  // docs/optimization/QWEN4_OPTIMISTIC_DECODE.md); layer states = linear-attention conv / recurrent, PLE conv.
+  OptimisticDecode od;
   // $SUC_Q4_PROFILE=1: batched-prefill chunks split into one command buffer per stage, GPU time per stage label
   // printed to stderr after forward() (the splits serialise the stages: for the breakdown, not for speed).
   bool prof = false;
@@ -380,7 +394,7 @@ struct Qwen4Model::Impl {
     m.out = out;
     m.in = in;
     const std::string& rep = t.representation_type;
-    if (rep == "vq" || rep == "additive" || rep == "tcq") {
+    if (rep == "vq" || rep == "additive" || rep == "tcq" || rep == "lrb") {
       if (!allow_suc) throw FormatError(name + ": SUC codes cannot serve an embedding gather");
       m.kind = Mat::Suc;
       m.lin = std::make_unique<Linear>(Linear::from_file(*ctx, *mf, t));
@@ -854,6 +868,9 @@ struct Qwen4Model::Impl {
   // f = SparseMoeBlock(u)
   void moe(MTL::ComputeCommandEncoder*& enc, const Layer& L) {
     const std::size_t E = cfg.num_experts, K = cfg.top_k, H = cfg.hidden, Fs = cfg.shared_intermediate;
+    const std::size_t li = std::size_t(&L - layers.data());
+    const bool optm = od.active() && L.moe->streamed();
+    const BufRef ei = optm ? od.eidx(li) : R(eidx);   // optimistic: every layer's routing kept for the host
     proj(enc, L.router, R(u), R(gates), 0);
     proj(enc, L.sh_gate, R(u), R(shg), 1);
     proj(enc, L.sh_up, R(u), R(shu), 2);
@@ -865,7 +882,7 @@ struct Qwen4Model::Impl {
       return std::pair<std::string, std::string>{"q4_route", join({T(), I(long(E)), I(long(K)), I(norm), I(long(tpg))})};
     }));
     set(enc, R(gates), 0);
-    set(enc, R(eidx), 1);
+    set(enc, ei, 1);
     set(enc, R(escores), 2);
     enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(tpg, 1, 1));
     enc->setComputePipelineState(ctx->pipeline("suc_swiglu", T()));
@@ -876,7 +893,9 @@ struct Qwen4Model::Impl {
     bytes(enc, nf, 3);
     enc->dispatchThreads(MTL::Size(Fs, 1, 1), MTL::Size(std::min<std::size_t>(256, Fs), 1, 1));
     barrier(enc);
-    if (L.moe->streamed()) {   // host sync: fetch the routed experts into the slot pool (and prefetch a guess)
+    if (optm) {   // no host sync: flag the first layer whose routed experts are not all resident
+      od.encode_miss_check(*ctx, enc, li, L.moe->stream()->resident_flags(L.moe->stream_layer()));
+    } else if (L.moe->streamed()) {   // host sync: fetch the routed experts into the slot pool (and prefetch a guess)
       const Layer* nxt = (&L != &layers.back() && L.moe->stream()->options().prefetch) ? &L + 1 : nullptr;
       if (nxt) {   // pre-gating guess: the next layer's router on this layer's MoE input
         proj(enc, nxt->router, R(u), R(pgates), 5);
@@ -889,11 +908,18 @@ struct Qwen4Model::Impl {
         set(enc, R(pscores), 2);
         enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(tpg, 1, 1));
       }
-      split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s);
-      L.moe->stream_in(static_cast<const uint32_t*>(eidx->contents()), K);
-      if (nxt) nxt->moe->stream_prefetch(static_cast<const uint32_t*>(peidx->contents()), K);
+      auto host = [this, &L, nxt, K]() {
+        L.moe->stream_in(static_cast<const uint32_t*>(eidx->contents()), K);
+        if (nxt) nxt->moe->stream_prefetch(static_cast<const uint32_t*>(peidx->contents()), K);
+      };
+      if (psync) {
+        psync->split(cur_cb, enc, host, &split_gpu_s);
+      } else {
+        split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s);
+        host();
+      }
     }
-    L.moe->encode_experts(*ctx, enc, R(u), R(eidx), R(escores), R(f), 1, moe_scratch);
+    L.moe->encode_experts(*ctx, enc, R(u), ei, R(escores), R(f), 1, moe_scratch);
     proj(enc, L.sh_down, R(shh), R(sh), 4);
     barrier(enc);
     enc->setComputePipelineState(ctx->pipeline(PsoKey{1018, {int64_t(opt.act)}}, [&]() {
@@ -908,12 +934,30 @@ struct Qwen4Model::Impl {
     barrier(enc);
   }
 
+  // One decode step (slot, position p) as optimistic segments; returns after the step completed.
+  void step_optimistic(std::size_t slot, std::size_t p, bool with_logits) {
+    const std::size_t K = cfg.top_k;
+    std::vector<char> streamed(cfg.layers, 0);
+    for (std::size_t l = 0; l < cfg.layers; ++l) streamed[l] = layers[l].moe && layers[l].moe->streamed();
+    od.step(*ctx, *opt.expert_stream, streamed,
+            [&](MTL::CommandBuffer* cb, MTL::ComputeCommandEncoder*& enc, std::size_t l0, std::size_t l1) {
+              cur_cb = cb;
+              encode_step_layers(enc, slot, p, l0, l1, with_logits);
+            },
+            [&](std::size_t l, const uint32_t* ids) { layers[l].moe->stream_in(ids, K); }, {}, &split_gpu_s);
+  }
+
   // One decode step for the token in slot `slot` (tok: hc copies; ple_e: n-gram rows) at position p.
   // enc / cur_cb are replaced at every streamed MoE layer (split_command_buffer).
   void encode_step(MTL::ComputeCommandEncoder*& enc, std::size_t slot, std::size_t p, bool with_logits) {
+    encode_step_layers(enc, slot, p, 0, cfg.layers, with_logits);
+  }
+  // Layers [l0, l1) of a decode step (l0 = 0: the embedding first; l1 = layers: the logits when with_logits).
+  void encode_step_layers(MTL::ComputeCommandEncoder*& enc, std::size_t slot, std::size_t p, std::size_t l0,
+                          std::size_t l1, bool with_logits) {
     const std::size_t H = cfg.hidden, W = cfg.stream(), a = as();
     // embedding -> hc identical streams (the gather of hc copies of the token id)
-    {
+    if (l0 == 0) {
       const Mat& m = embed;
       if (m.kind == Mat::Affine) {
         enc->setComputePipelineState(ctx->pipeline(PsoKey{1019, {int64_t(H), m.bits, int64_t(m.group), int64_t(m.sdtype), int64_t(opt.act)}}, [&]() {
@@ -941,7 +985,7 @@ struct Qwen4Model::Impl {
       return;
     }
     const std::size_t E = cfg.ple_dim, nple = cfg.ple_layer_ids.size();
-    for (std::size_t l = 0; l < cfg.layers; ++l) {
+    for (std::size_t l = l0; l < l1; ++l) {
       const Layer& L = layers[l];
       const BufRef x = R(hs, l * W * a), xo = R(hs, (l + 1) * W * a);
       BufRef cur = x;
@@ -957,7 +1001,7 @@ struct Qwen4Model::Impl {
       moe(enc, L);
       inject(enc, R(xa), xo);
     }
-    if (with_logits) {
+    if (with_logits && l1 == cfg.layers) {
       hyper_mix(enc, final_mixer, R(hs, cfg.layers * W * a));
       proj(enc, head, R(u), R(logits), 0);
       barrier(enc);
@@ -1520,7 +1564,15 @@ struct Qwen4Model::Impl {
     std::vector<std::pair<uint32_t, uint32_t>> rows;
     for (std::size_t i : group)
       for (std::size_t k = 0; k < K; ++k) rows.push_back({uint32_t(i * K + k), ids[i * K + k]});
-    const TilePlan P = plan_tiles(rows, fast('t') ? L.moe->fast_tile_rows() : L.moe->max_tile_rows(*ctx));
+    experts_rows(enc, L, rows, n);
+  }
+  std::size_t tile_max_bt(const Layer& L) const { return fast('t') ? L.moe->fast_tile_rows() : L.moe->max_tile_rows(*ctx); }
+  // the routed rows (i * K + k, expert) of the chunk, in row order (a subset: one streamed fetch group)
+  // (bt > 0: the tile height of the whole chunk's plan, so that a fetch group tiles as the resident chunk does)
+  void experts_rows(MTL::ComputeCommandEncoder* enc, const Layer& L, const std::vector<std::pair<uint32_t, uint32_t>>& rows,
+                    std::size_t n, std::size_t bt = 0) {
+    const std::size_t K = cfg.top_k;
+    const TilePlan P = plan_tiles(rows, tile_max_bt(L), nullptr, -1.0, bt);
     ensure_tiles(P.rows(), P.count());
     auto* tk = static_cast<uint32_t*>(t_tok->contents());
     for (std::size_t j = 0; j < P.rows(); ++j) tk[j] = P.src[j] / uint32_t(K);
@@ -1569,32 +1621,54 @@ struct Qwen4Model::Impl {
     if (!L.moe->streamed()) {
       experts_tiled(enc, L, all, n);
     } else {
-      const ExpertStream& xs = *L.moe->stream();
+      // Fetch groups by EXPERT: every routed expert of the chunk is read at most once per chunk and runs all its rows
+      // in one group (the same tiles as resident experts: same bits). Group 0 = the routed experts already in slots;
+      // the others hold at most half the unpinned slots, so the next group's reads (prefetch, never evicting the
+      // group in flight) overlap the GPU work of the current one.
+      ExpertStream& xs = *L.moe->stream();
+      const int sl = L.moe->stream_layer();
       const auto* ids = static_cast<const uint32_t*>(eidx_c->contents());
-      const std::size_t cap = std::max<std::size_t>(xs.max_distinct(L.moe->stream_layer()), K);
-      std::vector<char> in_uni(E, 0);
-      std::vector<std::size_t> group;
-      std::vector<uint32_t> gids;
-      std::size_t g = 0;
-      for (std::size_t i0 = 0; i0 < n;) {
-        std::fill(in_uni.begin(), in_uni.end(), 0);
-        std::size_t usz = 0, i = i0;
-        group.clear();
-        for (; i < n; ++i) {
-          std::size_t nw = 0;
-          for (std::size_t k = 0; k < K; ++k) nw += !in_uni[ids[i * K + k]];
-          if (!group.empty() && usz + nw > cap) break;
-          for (std::size_t k = 0; k < K; ++k)
-            if (!in_uni[ids[i * K + k]]) in_uni[ids[i * K + k]] = 1, ++usz;
-          group.push_back(i);
+      const std::size_t cap = std::max<std::size_t>(xs.max_distinct(sl), K);
+      // large chunks: groups of half the slots, the next one read while the current one runs; small chunks (the
+      // server / app profile, 64 tokens): groups as large as the slots (fewer host syncs matter more than overlap)
+      const bool overlap = n >= 256;
+      const std::size_t h = std::max<std::size_t>(1, overlap ? cap / 2 : cap);
+      std::vector<int32_t> gid(E, -1);
+      std::vector<char> res(E, 0);
+      for (uint32_t e : xs.resident(sl)) res[e] = 1;
+      std::vector<uint32_t> routed;
+      for (std::size_t r = 0; r < n * K; ++r)
+        if (gid[ids[r]] == -1) gid[ids[r]] = -2, routed.push_back(ids[r]);
+      std::sort(routed.begin(), routed.end());
+      std::vector<std::vector<uint32_t>> groups;
+      for (uint32_t e : routed)
+        if (res[e]) {
+          if (groups.empty()) groups.emplace_back();
+          gid[e] = 0;
+          groups[0].push_back(e);
         }
-        if (g++ > 0) split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s);   // the previous group used the slots
-        gids.clear();
-        for (std::size_t t : group) gids.insert(gids.end(), ids + t * K, ids + (t + 1) * K);
-        L.moe->stream_in(gids.data(), gids.size());
+      const bool res_group = !groups.empty();
+      for (uint32_t e : routed) {
+        if (res[e]) continue;
+        // small chunks fill the resident group up to the slots first (one fetch for hits and misses)
+        if (groups.empty() || (overlap && res_group && groups.size() == 1) || groups.back().size() >= h) groups.emplace_back();
+        gid[e] = int32_t(groups.size() - 1);
+        groups.back().push_back(e);
+      }
+      std::vector<std::pair<uint32_t, uint32_t>> rows;
+      for (std::size_t r = 0; r < n * K; ++r) rows.push_back({uint32_t(r), ids[r]});
+      const std::size_t bt = plan_tiles(rows, tile_max_bt(L)).bt;   // the resident chunk's tile height
+      for (std::size_t g = 0; g < groups.size(); ++g) {
+        if (g > 0)   // the previous group used the slots; read this one while it runs
+          split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s, [&]() {
+            if (overlap) xs.prefetch(sl, groups[g].data(), groups[g].size(), groups[g - 1].data(), groups[g - 1].size());
+          });
+        L.moe->stream_in(groups[g].data(), groups[g].size());
         ++chunk_fetches;
-        experts_tiled(enc, L, group, n);
-        i0 = i;
+        rows.clear();
+        for (std::size_t r = 0; r < n * K; ++r)
+          if (gid[ids[r]] == int32_t(g)) rows.push_back({uint32_t(r), ids[r]});
+        experts_rows(enc, L, rows, n, bt);
       }
     }
     mark(enc, "moe_combine_shared");
@@ -1996,6 +2070,19 @@ Qwen4Model::Qwen4Model(Context& ctx, const MappedFile& mf, const Qwen4Options& o
   if (opt.expert_stream) {
     opt.expert_stream->finalize();
     if (opt.expert_stream->min_max_distinct() < c.top_k) fail("expert stream: fewer unpinned slots than top_k");
+    if (stream_pipeline_enabled()) p_->psync = std::make_unique<PipelinedSync>(ctx);
+    // default (unset): auto, unless SUC_STREAM_PIPELINE=1 selected pipelined syncs; "0": plain syncs. Round 5
+    // (docs/optimization/QWEN4_OPTIMISTIC_DECODE.md): auto >= plain at 6 GB, +43 % at 10 GB, +9 % at 8 GB.
+    if (!c.dense && p_->od.configure(ctx, c.layers, c.top_k, p_->psync != nullptr, true, "qwen4")) {
+      for (std::size_t l = 0; l < c.layers; ++l) {   // the buffers a decode step updates in place
+        Impl::Layer& L = p_->layers[l];
+        if (!L.full) {
+          p_->od.add_state(ctx, l, L.lin.conv_state.get());
+          p_->od.add_state(ctx, l, L.lin.rec_state.get());
+        }
+        if (L.ple) p_->od.add_state(ctx, l, L.ple->state.get());
+      }
+    }
   }
   m.load_ngram();
   // the GPU views must not cover the tables (only whole pages can be left out: a table's first / last page may be
@@ -2121,6 +2208,8 @@ Qwen4Model::~Qwen4Model() = default;
 
 const Qwen4Config& Qwen4Model::config() const { return p_->cfg; }
 uint64_t Qwen4Model::chunk_fetches() const { return p_->chunk_fetches; }
+uint64_t Qwen4Model::optimistic_steps() const { return p_->od.steps(); }
+uint64_t Qwen4Model::optimistic_replays() const { return p_->od.replays(); }
 std::size_t Qwen4Model::ngram_cpu_workers() const {return p_->ngram_workers_last;}
 std::size_t Qwen4Model::ngram_head_tasks() const {return p_->ngram_tasks_last;}
 std::size_t Qwen4Model::position() const { return p_->pos; }
@@ -2220,6 +2309,13 @@ uint32_t Qwen4Model::forward(const std::vector<uint32_t>& tokens, bool with_logi
     m.gather_ngram_batch(n,ng_ids,pe,nple);
     m.ngram_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ng).count();
     const auto t_enc = std::chrono::steady_clock::now();
+    const bool use_opt = m.od.enabled() && !(m.ring && n > 1) && m.od.pick();
+    if (use_opt) {   // optimistic streamed decode steps (own command buffers)
+      m.split_gpu_s = 0.0;
+      for (std::size_t i = 0; i < n; ++i) m.step_optimistic(i, m.pos + i, with_logits && last_chunk && i + 1 == n);
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.gpu_s += m.split_gpu_s;
+    } else {
     MTL::CommandBuffer* cb = m.ctx->queue()->commandBuffer();
     MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
     m.cur_cb = cb;
@@ -2235,10 +2331,15 @@ uint32_t Qwen4Model::forward(const std::vector<uint32_t>& tokens, bool with_logi
       }
     }
     cb = m.cur_cb;
-    enc->endEncoding();
-    m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
-    cb->commit();
-    cb->waitUntilCompleted();
+    if (m.psync && m.psync->pending()) {
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.psync->finish(cb, enc, &m.split_gpu_s);
+    } else {
+      enc->endEncoding();
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      cb->commit();
+      cb->waitUntilCompleted();
+    }
     if (cb->status() != MTL::CommandBufferStatusCompleted) {
       auto* e = cb->error();
       fail("command buffer failed: " + std::string(e ? e->localizedDescription()->utf8String() : "?"));
@@ -2246,6 +2347,9 @@ uint32_t Qwen4Model::forward(const std::vector<uint32_t>& tokens, bool with_logi
     m.gpu_s += m.split_gpu_s + cb->GPUEndTime() - cb->GPUStartTime();
     m.prof_add(cb->GPUEndTime() - cb->GPUStartTime());
     m.prof_label = nullptr;
+    }
+    if (m.od.is_auto() && !(m.ring && n > 1))   // auto: per-token wall time of the mode this call used
+      m.od.record(use_opt, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count() / double(n));
     if (m.rows_out) {
       const std::size_t V = c.vocab, o = m.rows_out->size();
       m.rows_out->resize(o + n * V);

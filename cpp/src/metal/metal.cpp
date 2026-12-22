@@ -174,6 +174,7 @@ struct Context::Impl {
   // memoized tuning answers (the cache JSON is immutable after construction; the lookups ran on every dispatch)
   std::map<int, std::string> cbin_memo;
   std::map<int, int> mmb_memo;
+  std::map<int, int> lrb_memo;   // key bt · 4 + mode (lrb_vec_rows), -1 (lrb_mma_min_batch)
   std::map<std::size_t, std::pair<int, int>> rbc_memo;
   std::mutex mu;
   double compile_s = 0.0;
@@ -359,6 +360,58 @@ int Context::mma_min_batch_uncached(int m) const {
   const Json* s = p_->section("mma_min_batch");
   if (const Json* v = nearest(s ? s->find("choice") : nullptr, m); v && v->is_int()) return int(v->as_int());
   return 5;
+}
+
+int Context::lrb_vec_rows(int bt, int mode) const {
+  const int key = bt * 4 + mode;
+  {
+    std::lock_guard<std::mutex> lock(p_->mu);
+    if (auto it = p_->lrb_memo.find(key); it != p_->lrb_memo.end()) return it->second;
+  }
+  // lrb_matmul._vec_rows: the tuned choice "vec_rows"[mode] (exact bt, else the nearest key, first in file order on a
+  // tie, as Python's min()), else VEC_R[mode] (nearest key, the smaller on a tie)
+  int r = 0;
+  const Json* s = p_->section("lrb");
+  const Json* c = s ? s->find("choice") : nullptr;
+  const Json* vr = c ? c->find("vec_rows") : nullptr;
+  const Json* m = vr ? vr->find(std::to_string(mode)) : nullptr;
+  if (m && m->is_object() && !m->as_object().empty()) {
+    if (const Json* v = m->find(std::to_string(bt)); v && v->is_int() && v->as_int()) r = int(v->as_int());
+    if (!r) {
+      const Json* best = nullptr;
+      long bd = 0;
+      for (const auto& [k, v] : m->as_object()) {
+        const long d = std::labs(std::strtol(k.c_str(), nullptr, 10) - bt);
+        if (!best || d < bd) best = &v, bd = d;
+      }
+      if (best && best->is_int()) r = int(best->as_int());
+    }
+  }
+  if (!r) {
+    static const int keys[4] = {1, 2, 4, 8};
+    static const int def[2][4] = {{4, 2, 1, 1}, {4, 4, 4, 2}};
+    int bi = 0;
+    for (int i = 1; i < 4; ++i)
+      if (std::abs(keys[i] - bt) < std::abs(keys[bi] - bt)) bi = i;
+    r = def[mode ? 1 : 0][bi];
+  }
+  std::lock_guard<std::mutex> lock(p_->mu);
+  p_->lrb_memo[key] = r;
+  return r;
+}
+
+int Context::lrb_mma_min_batch() const {
+  {
+    std::lock_guard<std::mutex> lock(p_->mu);
+    if (auto it = p_->lrb_memo.find(-1); it != p_->lrb_memo.end()) return it->second;
+  }
+  int r = 32;   // lrb_matmul.MMA_MIN_BATCH
+  const Json* s = p_->section("lrb");
+  const Json* c = s ? s->find("choice") : nullptr;
+  if (const Json* v = c ? c->find("mma_min_batch") : nullptr; v && v->is_int() && v->as_int() > 0) r = int(v->as_int());
+  std::lock_guard<std::mutex> lock(p_->mu);
+  p_->lrb_memo[-1] = r;
+  return r;
 }
 
 std::pair<int, int> Context::rotation_block_config(std::size_t n) const {
@@ -784,9 +837,18 @@ bool Linear::supported(const TensorDesc& t, std::string* why) {
     if (why) *why = w;
     return false;
   };
+  if (t.representation_type == "lrb") {   // suc.kernels.lrb_matmul.LrbLinear
+    if (t.shape.size() != 2) return no("not 2-D");
+    if (t.has_residual()) return no("lrb with a residual");
+    if (!t.params || !t.params->find("rank")) return no("no lrb rank");
+    if (t.shape[1] % 32) return no("lrb kernels need in_features % 32 == 0");
+    // LrbLinear rotates x in float32 and runs the float32 kernels; not ported (the L2 QAT files have no rotate_in)
+    if (param_bool(*t.params, "rotate_in", false)) return no("lrb with an input rotation is not supported");
+    return true;
+  }
   const bool tcq = t.representation_type == "tcq";
   if (t.representation_type != "vq" && t.representation_type != "additive" && !tcq)
-    return no("representation " + t.representation_type + " has no GPU kernel (vq / additive / tcq only)");
+    return no("representation " + t.representation_type + " has no GPU kernel (vq / additive / tcq / lrb only)");
   if (t.shape.size() != 2) return no("not 2-D");
   const std::string& rt = t.residual_type;
   if (rt != "none" && rt != "sparse_fp16" && rt != "sparse_int8" && rt != "columns_fp16" && rt != "columns_int8")
@@ -821,6 +883,34 @@ Linear Linear::from_file(Context& ctx, const MappedFile& mf, const TensorDesc& t
   const bool residual = t.has_residual();
   const Json& p = residual ? (*t.params)["base"] : *t.params;
   const std::string pre = residual ? "base." : "";
+  if (t.representation_type == "lrb") {
+    // u_sign (P, out, WR) / vt_sign (P, rank, in/32) u32 words, h (P, out) / g (P, in) / l (P, rank) f16: the arrays
+    // LrbLinear binds, read in place
+    L.lrb_ = true;
+    const ArrayRecord &ur = t.array("u_sign"), &vr = t.array("vt_sign"), &hr = t.array("h"), &gr = t.array("g"),
+                      &lr = t.array("l");
+    LrbLayout& lb = L.lrb_l_;
+    lb.rank = std::size_t(p["rank"].as_uint());
+    lb.rp = 32 * ((lb.rank + 31) / 32);
+    lb.np = ur.shape.size() == 3 ? std::size_t(ur.shape[0]) : 0;
+    lb.in = L.in_;
+    lb.out = L.out_;
+    using V = std::vector<uint64_t>;
+    if (!lb.rank || (lb.np != 1 && lb.np != 2) || ur.packed || vr.packed || ur.dtype != DType::U32 ||
+        vr.dtype != DType::U32 || ur.shape != V{lb.np, L.out_, lb.wr()} || vr.shape != V{lb.np, lb.rank, L.in_ / 32})
+      throw FormatError(t.name + ": lrb sign words do not match the layout");
+    using AN = std::pair<const ArrayRecord*, std::size_t>;
+    for (const auto& [a, n] : {AN{&hr, L.out_}, AN{&gr, L.in_}, AN{&lr, lb.rank}})
+      if (a->dtype != DType::F16 || a->shape != V{lb.np, n}) throw FormatError(t.name + ": lrb h / g / l must be f16 (P, n)");
+    L.lu_ = mf.at(ur);
+    L.lvt_ = mf.at(vr);
+    L.lh_ = mf.at(hr);
+    L.lg_ = mf.at(gr);
+    L.ll_ = mf.at(lr);
+    L.bits_ = 1;
+    L.zero_copy_bytes_ = L.weight_bytes_ = ur.nbytes + vr.nbytes + hr.nbytes + gr.nbytes + lr.nbytes;
+    return L;
+  }
   if (t.representation_type == "tcq") {
     // streams (out · in/T, NW) packed at kv bits: viewed as (out, in/T · NW) u32 they are the kernel layout (zero-copy)
     L.tcq_ = true;
@@ -1047,8 +1137,120 @@ Linear Linear::from_host(Context& ctx, const HostLayer& h) {
   return L;
 }
 
+// ------------------------------------------------------------------------------------------ lrb launches
+
+void encode_lrb_stage(Context& ctx, MTL::ComputeCommandEncoder* enc, LrbKind kind, int stage, const LrbLayout& L,
+                      BufRef x, Act xa, BufRef bits, BufRef sc, BufRef post, BufRef y, Act ya, std::size_t nb, int mode,
+                      std::size_t n_tiles, int variant, BufRef eidx, BufRef eoff) {
+  // = lrb_matmul._stage
+  const std::size_t prp = L.np * L.rp;
+  const std::size_t w = stage == 1 ? L.in / 32 : L.wr();
+  const std::size_t xw = stage == 1 ? L.in : prp, yw = stage == 1 ? prp : L.out;
+  const std::size_t nrows = stage == 1 ? prp : L.out;
+  int r = 0, sg = 0, ch = 0;
+  if (kind == LrbKind::Tg) {
+    r = ctx.lrb_vec_rows(int(nb), mode);
+    sg = std::max(1, std::min(8, 32 / r));                 // VEC_SG; rows per threadgroup divide RP
+    const int nv = mode == 0 ? 8 : 4;
+    ch = std::max(1, std::min(int(w), 16384 / (int(nb) * nv * 16)));   // TG_BYTES
+  }
+  const PsoKey key{6001, {int64_t(kind) | int64_t(stage) << 4 | int64_t(variant) << 8 | int64_t(xa) << 12 |
+                              int64_t(ya) << 16 | int64_t(mode) << 20 | int64_t(L.np) << 24 | int64_t(nb) << 32,
+                          int64_t(L.rank), int64_t(L.in), int64_t(L.out), int64_t(r) | int64_t(sg) << 16 | int64_t(ch) << 32,
+                          0, 0}};
+  enc->setComputePipelineState(ctx.pipeline(key, [&]() {
+    static const char* names[3] = {"tg", "mma", "mma2"};
+    const std::string name = std::string("suc_lrb_") + (variant ? "switch_" : "") + names[int(kind)] +
+                             (variant == 2 ? "_tab" : "");
+    std::string targs = join({act_msl(xa), I(stage), I(long(L.np)), I(long(L.rank)), I(long(L.rp)), I(long(L.in)),
+                              I(long(L.out)), I(long(w)), I(long(xw)), I(long(yw)), I(long(nb))});
+    if (kind == LrbKind::Tg) targs += ", " + join({I(ch), I(long(nb)), I(r), I(sg), I(mode), act_msl(ya)});
+    else if (kind == LrbKind::Mma) targs += std::string(", float, ") + act_msl(ya);   // _tile_type: float32 x only
+    else targs += std::string(", ") + act_msl(ya);
+    return std::pair<std::string, std::string>{name, targs};
+  }));
+  enc->setBuffer(x.buffer, x.offset, 0);
+  enc->setBuffer(bits.buffer, bits.offset, 1);
+  enc->setBuffer(sc.buffer, sc.offset, 2);
+  enc->setBuffer(post.buffer, post.offset, 3);
+  if (variant) {
+    enc->setBuffer(eidx.buffer, eidx.offset, 4);
+    enc->setBuffer(y.buffer, y.offset, 5);
+    if (variant == 2) enc->setBuffer(eoff.buffer, eoff.offset, 6);
+  } else {
+    enc->setBuffer(y.buffer, y.offset, 4);
+  }
+  if (kind == LrbKind::Tg) {
+    const std::size_t groups = (nrows + std::size_t(sg * r) - 1) / std::size_t(sg * r);
+    enc->dispatchThreads(MTL::Size(groups * sg * 32, 1, n_tiles), MTL::Size(sg * 32, 1, 1));
+  } else {
+    const std::size_t t = kind == LrbKind::Mma2 ? 64 : 32;   // mma2: 64 x 64 tiles; mma: MMA_TILE
+    enc->dispatchThreads(MTL::Size((nrows + t - 1) / t * 128, (nb + t - 1) / t, n_tiles), MTL::Size(128, 1, 1));
+  }
+}
+
+void Linear::encode_lrb(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef y, std::size_t B, Act xa,
+                        Act ya, Workspace& ws, Path path) const {
+  // = lrb_matmul_metal(path="auto")
+  const LrbLayout& L = lrb_l_;
+  const bool h16 = xa != Act::F32;
+  const bool autop = path == Path::Auto || path == Path::Prefill;
+  const std::size_t prp = L.np * L.rp;
+  auto grow = [&](std::size_t bytes) {
+    if (ws.y32_bytes < bytes) ws.y32 = ctx.new_buffer(bytes), ws.y32_bytes = bytes;
+  };
+  if (autop && B == 1 && h16 && 2 * (L.in + prp) + 4096 <= 28 * 1024) {   // rec_choice / rec_fits
+    const std::size_t nbits = prp * L.in;
+    const int ntg = L.out <= 4096 ? (nbits <= 12600000 ? 1 : 0) : (nbits <= 7000000 ? 2 : 0);
+    if (ntg) {
+      const int sg = 24, r = 4;
+      const PsoKey key{6002, {int64_t(xa) | int64_t(ya) << 4 | int64_t(L.np) << 8 | int64_t(ntg) << 12, int64_t(L.rank),
+                              int64_t(L.in), int64_t(L.out), 0, 0, 0}};
+      enc->setComputePipelineState(ctx.pipeline(key, [&]() {
+        // TX, NP, RANK, RP, IN, OUT, WIN, WR, BT, R, SG, NTG, TO (lrb_rec_metal)
+        return std::pair<std::string, std::string>{
+            "suc_lrb_rec", join({act_msl(xa), I(long(L.np)), I(long(L.rank)), I(long(L.rp)), I(long(L.in)),
+                                 I(long(L.out)), I(long(L.in / 32)), I(long(L.wr())), "1", I(r), I(sg), I(ntg),
+                                 act_msl(ya)})};
+      }));
+      const BufRef bs[7] = {x, lvt_, lg_, ll_, lu_, lh_, y};
+      for (int i = 0; i < 7; ++i) enc->setBuffer(bs[i].buffer, bs[i].offset, i);
+      enc->dispatchThreads(MTL::Size(std::size_t(ntg) * sg * 32, 1, 1), MTL::Size(sg * 32, 1, 1));
+      return;
+    }
+  }
+  const bool mma = path == Path::Mma || (autop && int(B) >= ctx.lrb_mma_min_batch());
+  if (mma) {
+    const LrbKind k = h16 ? LrbKind::Mma2 : LrbKind::Mma;   // PREFILL_KIND "mma2" for 16-bit x: t in half
+    const Act ta = h16 ? Act::F16 : Act::F32;
+    grow(B * prp * act_size(ta));
+    const BufRef t{ws.y32.get(), 0};
+    encode_lrb_stage(ctx, enc, k, 1, L, x, xa, lvt_, lg_, ll_, t, ta, B, 0);
+    barrier(enc);
+    encode_lrb_stage(ctx, enc, k, 2, L, t, ta, lu_, lh_, lh_, y, ya, B, 0);
+    return;
+  }
+  // tg in chunks of VEC_MAX_BT rows (each chunk's own NB, as the Python loop); t of all chunks, one barrier
+  constexpr std::size_t kMaxBt = 8;
+  const int mode = lrb_mode(xa);
+  grow(B * prp * 4);
+  const BufRef t{ws.y32.get(), 0};
+  for (std::size_t b0 = 0; b0 < B; b0 += kMaxBt)
+    encode_lrb_stage(ctx, enc, LrbKind::Tg, 1, L, x.at(b0 * L.in * act_size(xa)), xa, lvt_, lg_, ll_,
+                     t.at(b0 * prp * 4), Act::F32, std::min(kMaxBt, B - b0), mode);
+  barrier(enc);
+  for (std::size_t b0 = 0; b0 < B; b0 += kMaxBt)
+    encode_lrb_stage(ctx, enc, LrbKind::Tg, 2, L, t.at(b0 * prp * 4), Act::F32, lu_, lh_, lh_,
+                     y.at(b0 * L.out * act_size(ya)), ya, std::min(kMaxBt, B - b0), mode);
+}
+
 std::string Linear::path_for(const Context& ctx, std::size_t B, Path path) const {
   if (path == Path::Prefill) path = Path::Auto;
+  if (lrb_) {
+    const bool h16 = true;   // reports: activations are 16-bit in the model graphs
+    if (path == Path::Auto && B == 1 && h16) return "rec|tg";
+    return path == Path::Mma || (path == Path::Auto && int(B) >= ctx.lrb_mma_min_batch()) ? "mma2" : "tg";
+  }
   std::string s;
   const std::size_t tile = tcq_ ? kTcqMaxBatchTile : std::size_t(ctx.tuning().max_batch_tile);
   for (std::size_t b0 = 0; b0 < B; b0 += tile) {
@@ -1062,6 +1264,7 @@ std::string Linear::path_for(const Context& ctx, std::size_t B, Path path) const
 
 void Linear::encode_kernel(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef y, std::size_t B, Act xa,
                            Act ya, Path path) const {
+  if (lrb_) fail(name_ + ": lrb layers need a workspace (Linear::encode / encode_stage)");
   const bool prefill = path == Path::Prefill;
   if (prefill) path = Path::Auto;
   if (tcq_) {   // = tcq_matmul_metal: batch tiles of at most MAX_BATCH_TILE rows, one launch each
@@ -1273,6 +1476,7 @@ void ensure(Context& ctx, BufPtr& b, std::size_t& cap, std::size_t bytes) {
 
 void Linear::encode(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef y, std::size_t B, Act act,
                     Workspace& ws, Path path) const {
+  if (lrb_) return encode_lrb(ctx, enc, x, y, B, act, act, ws, path);
   BufRef xr = x;
   if (seed_in_) {
     ensure(ctx, ws.xr, ws.xr_bytes, B * in_ * act_size(act));
@@ -1304,6 +1508,7 @@ void Linear::encode(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, Buf
 }
 
 std::size_t Linear::max_exact_rows(const Context& ctx) const {
+  if (lrb_) return 1;   // the decode step runs "rec": rows exact only one at a time
   if (tcq_) return std::min<std::size_t>(kTcqExactRows, kTcqMaxBatchTile);   // vec tiles: rows independent
   if (1 >= ctx.mma_min_batch(int(M_))) return 1;   // decode runs the mma lookup: no row-exact batched variant
   // suc_lookup_vec's CHUNK switch (the per-lane group assignment) as a function of BT (= SwitchLinear::max_tile_rows)
@@ -1372,6 +1577,13 @@ void Linear::encode_kernel_exact(Context& ctx, MTL::ComputeCommandEncoder* enc, 
 
 void Linear::encode_rows_exact(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef y, std::size_t B,
                                Act act, Workspace& ws) const {
+  if (lrb_) {   // one row per launch sequence = the decode step's own plan (t reused: a barrier per row)
+    for (std::size_t b = 0; b < B; ++b) {
+      if (b) barrier(enc);
+      encode_lrb(ctx, enc, x.at(b * in_ * act_size(act)), y.at(b * out_ * act_size(act)), 1, act, act, ws, Path::Auto);
+    }
+    return;
+  }
   BufRef xr = x;
   if (seed_in_) {
     ensure(ctx, ws.xr, ws.xr_bytes, B * in_ * act_size(act));
@@ -1412,6 +1624,7 @@ void Linear::encode_stage(Context& ctx, MTL::ComputeCommandEncoder* enc, int sta
                           std::size_t B, Act act, Workspace& ws, Path path) const {
   const bool res = has_residual();
   if (stage < 0 || stage >= stages()) fail(name_ + ": no stage " + std::to_string(stage));
+  if (lrb_) return encode_lrb(ctx, enc, xr, y, B, act, act, ws, path);   // one stage (two launches inside)
   if (stage == 0) {
     if (!seed_out_ && !res) {
       encode_kernel(ctx, enc, xr, y, B, act, act, path);
@@ -1450,7 +1663,7 @@ const uint8_t* host_ptr(BufRef r) { return static_cast<const uint8_t*>(r.buffer-
 }  // namespace
 
 std::string FusedLinear::key(const Linear& l) {
-  if (l.tcq_) return "";   // trellis-coded projections run their own launch (compressed_model.group_fusable_key)
+  if (l.tcq_ || l.lrb_) return "";   // lrb: LrbLinear runs alone; trellis-coded projections run their own launch (compressed_model.group_fusable_key)
   if (l.seed_out_ && !blocks_supported(l.out_)) return "";
   if (l.seed_in_ && !blocks_supported(l.in_)) return "";
   return join({I(long(l.in_)), I(long(l.bits_)), I(long(l.M_)), I(long(l.K_)), I(long(l.G_)),

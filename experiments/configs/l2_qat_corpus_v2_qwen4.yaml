@@ -1,0 +1,14 @@
+# LittleBit QAT corpus v2 (docs/littlebit_qat_corpus_v2.md), Qwen4 tokenizer (tokenizer-compat BPE): 20 M tokens,
+# per-domain rows (2 k; extended reasoning 16 k; long context 32 k) + the held-out per-domain eval set.
+# CPU only: suc build-qat-corpus experiments/configs/l2_qat_corpus_v2_qwen4.yaml (target_tokens up to 200 M).
+name: l2_qat_corpus_v2_qwen4
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Users/username/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+qat_corpus:
+  sources: v2
+  mix: qat_v2
+  target_tokens: 20000000
+  workers: 16
+seed: 12345

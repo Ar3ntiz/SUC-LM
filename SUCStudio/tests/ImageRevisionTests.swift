@@ -27,7 +27,7 @@ import AppKit
         assert(store.selected!.messages.last!.text=="new")
         let latestUser=store.selected!.messages[0].id;assert(latestUser != oldUser)
         await store.reviseMessage(latestUser,regenerate:false);assert(store.selected!.messages.isEmpty && store.selected!.draft=="Original" && store.selected!.id==session)
-        assert(HookSamples.all.count==4 && HookSamples.all.allSatisfy{!$0.command.isEmpty})
+        assert(HookSamples.all.count==6 && HookSamples.all.allSatisfy{!$0.command.isEmpty})
         print("Image/revision tests passed: sniffing, JPEG, archive, multimodal payload, local rejection, same-session edit/reload and stale events")
     }
 }

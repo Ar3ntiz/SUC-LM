@@ -58,6 +58,7 @@ struct Qwen4Config {
   std::size_t idx_heads = 0, idx_dim = 0, idx_budget = 0, idx_ratio = 0;
   bool gate_sigmoid = true;           // RMSNormGated activation (output_gate_type, else hidden_act)
   bool dense = false;                 // qwen3_5: pre-norm blocks with a dense SwiGLU MLP (no hc / MoE / PLE / indexer)
+  std::string family;                 // model_type: qwen4_exp, qwen4_moe (Qwen4-35B-A3B, same graph) or qwen3_5
   std::size_t intermediate = 0;       // dense MLP width
   uint32_t eos = 0;
   std::string torch_dtype;
@@ -65,7 +66,11 @@ struct Qwen4Config {
   std::size_t stream() const { return hc * hidden; }
   std::size_t ngram_heads() const { return (ngram_size - 1) * heads_per_ngram; }
   int ple_index(std::size_t layer) const;   // index into ple_layer_ids of 0-indexed `layer`, or -1
-  static bool is_qwen4(const Json& arch);   // model_type qwen4_exp or qwen3_5 (dense)
+  // KV-cache bytes per context token at `act_bytes` per element: K + V of every full-attention layer, the indexer
+  // keys (+ their block summaries), and the per-head score row (Qwen4Model's allocations; linear-attention state is
+  // constant in the context length)
+  double kv_bytes_per_token(double act_bytes) const;
+  static bool is_qwen4(const Json& arch);   // model_type qwen4_exp, qwen4_moe or qwen3_5 (dense)
   static Qwen4Config from_architecture(const Json& arch);
 };
 
@@ -139,6 +144,10 @@ class Qwen4Model {
   std::vector<float> logits() const;          // (vocab) of the last step with logits
   std::vector<float> hidden_states() const;   // (layers + 1, hc · hidden) streams of the last step
   uint64_t chunk_fetches() const;
+  // Optimistic streamed decode ($SUC_STREAM_OPTIMISTIC, default auto; "0" off): decode steps run that way, segment
+  // re-runs after a miss.
+  uint64_t optimistic_steps() const;
+  uint64_t optimistic_replays() const;
   std::size_t ngram_cpu_workers() const;
   std::size_t ngram_head_tasks() const;              // streamed expert fetches of batched-prefill chunks
   double last_gpu_seconds() const;

@@ -132,7 +132,7 @@ Suc1File Suc1File::open(const std::string& path, const OpenOptions& opt) {
   const Header& H = f.header_;
   if (H.format_version != kFormatVersion)
     fail(path, "unsupported format_version " + std::to_string(H.format_version) + " (reader supports 1)");
-  const uint64_t known = kFlagCodebooks | kFlagResidual | kFlagRotation;
+  const uint64_t known = kFlagCodebooks | kFlagResidual | kFlagRotation | kFlagLowrankBinary;
   if (H.global_flags & ~known) fail(path, "unknown global_flags bits");
   if (H.directory_offset != kHeaderSize) fail(path, "directory_offset must be 64");
   if (H.footer_offset > f.size_ || H.directory_size > f.size_ ||
@@ -320,6 +320,7 @@ void Suc1File::validate_layout() const {
     if (!t.codebook_ids.empty()) flags |= kFlagCodebooks;
     if (t.residual_type != "none") flags |= kFlagResidual;
     if (t.rotation != "none") flags |= kFlagRotation;
+    if (t.representation_type == "lrb") flags |= kFlagLowrankBinary;
   }
   if (flags != header_.global_flags) fail(path_, "global_flags disagree with the tensor descriptors");
   std::sort(segs.begin(), segs.end(), [](const Seg& a, const Seg& b) { return a.off < b.off; });

@@ -52,13 +52,15 @@ static void usage() {
                "                     [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed S]\n"
                "                     [--mixed-experts routed|all] [--max-view-bytes N]\n"
                "                     [--expert-budget BYTES[K|M|G] [--hot-experts FILE|auto] [--expert-policy lru|slru]\n"
-               "                      [--expert-io-threads N] [--expert-pin-fraction F] [--expert-prefetch] [--expert-cached-io]]\n"
+               "                      [--expert-io-threads N] [--expert-pin-fraction F] [--expert-prefetch] [--expert-cached-io] [--expert-cold-start]]\n"
                "  --expert-budget: SSD expert streaming (MoE files): the routed experts are read from the file on demand\n"
                "  (pread + F_NOCACHE, --expert-io-threads, default 8) into per-layer GPU slot pools of BYTES in total, kept\n"
                "  out of the GPU mapping; LRU / segmented LRU (default slru) plus a pinned hot set (--hot-experts: the\n"
                "  hot_experts.json of `suc compress`, auto = the one next to the file; up to --expert-pin-fraction of the\n"
-               "  budget, default 0.5); --expert-prefetch reads the next layer's predicted experts ahead. Same tokens as\n"
-               "  resident; one command buffer in flight. --expert-cached-io: reads through the page cache (A/B).\n"
+               "  budget, default 0.5); --expert-prefetch reads the next layer's predicted experts ahead; --expert-cold-start empties\n"
+               "  the slots after the warm-up pass (the timed prefill reads its experts from the file). Same tokens as\n"
+               "  resident; pipelined host syncs (SUC_STREAM_PIPELINE=0: one command buffer in flight). --expert-cached-io: reads\n"
+               "  through the page cache (A/B).\n"
                "  Sampling (temperature > 0): top-k, then top-p, then min-p on logits / T, a draw from std::mt19937_64(seed)\n"
                "  (reproducible, not mlx-lm's RNG); synchronous decode. Default: greedy.\n"
                "  --prompt / --prompt-file: text prompt, encoded with the Qwen BPE tokenizer (no chat template); the\n"
@@ -67,7 +69,9 @@ static void usage() {
                "  --chat: wrap the prompt in the Qwen3 chat template (one user turn, optional system turn, generation\n"
                "  prompt; --no-think = enable_thinking=False). Use --stop-eos to stop at <|im_end|>. qwen4_exp files use the\n"
                "  Qwen3.8-Flash-Next template (reasoning-effort system turn, '<think>\\n' generation prompt; --reasoning-effort,\n"
-               "  default xhigh). --print-prompt: print 'prompt: ids' and exit (no model load).\n"
+               "  default xhigh); qwen4_moe files (Qwen4-35B-A3B) the Qwen4 template of encoding_qwen4.py (first system turn\n"
+               "  'Reasoning effort is set to E.', E = xhigh|high|low|off, default high, off / --no-think = '<think></think>').\n"
+               "  --print-prompt: print 'prompt: ids' and exit (no model load).\n"
                "  Decode: pipelined by default (each step's argmax is written to the GPU token buffer and the next step\n"
                "  is encoded while the GPU runs, up to --depth command buffers in flight); --sync (and any per-step\n"
                "  output: --logits-out / --hidden-out / --nll-out / --force) waits for every step.\n"
@@ -170,7 +174,7 @@ int main(int argc, char** argv) {
       else if (a == "--reasoning-effort") {
         effort = next();
         if (!valid_effort(effort))
-          throw std::invalid_argument("--reasoning-effort xhigh|medium|low (qwen4_exp) or low|high|max (deepseek_v4, glm5_next)");
+          throw std::invalid_argument("--reasoning-effort xhigh|medium|low (qwen4_exp), xhigh|high|low|off (qwen4_moe) or low|high|max (deepseek_v4, glm5_next)");
       }
       else if (a == "--tokens-file") {
         std::ifstream in(next());
@@ -210,7 +214,7 @@ int main(int argc, char** argv) {
     // tokenizer: --tokenizer PATH, else the tokenizer.json the SUC1 header pins (tokenizer_id, sha256-checked)
     std::optional<Tokenizer> tok;
     if (prompt_text || want_text || !tokenizer_path.empty()) {
-      const std::string tp = tokenizer_path.empty() ? resolve_tokenizer_path(f.tokenizer_id()) : tokenizer_path;
+      const std::string tp = tokenizer_path.empty() ? resolve_tokenizer_path(f.tokenizer_id(), path) : tokenizer_path;
       tok = Tokenizer::from_file(tp);
       if (prompt_text) {
         // --chat: the model family's chat template for one user turn (+ optional system turn) with the generation
@@ -293,10 +297,10 @@ int main(int argc, char** argv) {
       // Preserve the CLI's historical automatic chunk. App/server retain their
       // conservative shared default; explicit --chunk 64 is no longer a sentinel.
       const std::size_t qchunk = rf.chunk_given ? chunk :
-          (!rf.exact_prefill && !prefill_exact_env() && qo.layer_prefill && !xs
+          (!rf.exact_prefill && !prefill_exact_env() && qo.layer_prefill
               ? std::min<std::size_t>(1024, prompt.size()) : 0);
       // the default chunk no larger than the prompt (the chunk scratch is allocated for --chunk rows)
-      qo.chunk = rows_needed ? 1 : suc::prefill_chunk(qc.dense ? "qwen3_5" : "qwen4_exp", prompt.size(),
+      qo.chunk = rows_needed ? 1 : suc::prefill_chunk(qc.family, prompt.size(),
           qchunk, rf.exact_prefill || prefill_exact_env(), qo.layer_prefill, bool(xs));
       qo.expert_stream = xs.get();
       Qwen4Model model(ctx, mf, qo);
@@ -324,6 +328,7 @@ int main(int argc, char** argv) {
         model.forward(std::vector<uint32_t>(prompt.begin(), prompt.begin() + std::min(prompt.size(), qo.chunk)), true);
       }
       model.reset();
+      if (xs && rf.expert_cold_start) xs->drop_unpinned();
       if (xs) xs->reset_stats();
       const double compile_s = ctx.compile_seconds();
       uint32_t next = 0;
@@ -347,6 +352,7 @@ int main(int argc, char** argv) {
       const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count();
       const double prefill_compile_s = ctx.compile_seconds() - compile_s;
       const double prefill_gpu_s = model.last_gpu_seconds();
+      const std::string xs_prefill = xs ? xs->stats_json() : std::string();   // the prompt's share of the stream stats
       std::string prefill_logits_sha, prefill_streams_sha;   // last prompt token: batch and token prefill must agree
       {
         const auto l = model.logits();
@@ -406,7 +412,7 @@ int main(int argc, char** argv) {
                      "views, read row by row), "
                      "copied execution arrays %.2f MB, KV cache %.2f MB (%zu positions), states %.2f MB, arena %.2f MB, "
                      "workspace %.2f MB; process phys_footprint %.1f MB, resident %.1f MB (peak %.1f MB)\n",
-                     qc.dense ? "qwen3_5" : "qwen4_exp", qc.layers, qc.hidden, qc.hc, qc.num_experts, qc.top_k, model.suc_projections(), model.expert_stacks(),
+                     qc.family.c_str(), qc.layers, qc.hidden, qc.hc, qc.num_experts, qc.top_k, model.suc_projections(), model.expert_stacks(),
                      model.ngram_quantized() ? "row-affine" : "raw", std::string(act_name(qo.act)).c_str(),
                      ctx.device_name().c_str(), load_s, ctx.pipelines_compiled(), compile_s, prompt.size(),
                      1e3 * prefill_s / double(prompt.size()), 1e3 * ngram_s / double(prompt.size()), decode_ms.size(), dmed,
@@ -416,14 +422,15 @@ int main(int argc, char** argv) {
       if (!json_out.empty()) {
         std::ofstream o(json_out);
         o << "{\"file\": \"" << path << "\", \"device\": \"" << ctx.device_name() << "\", \"architecture\": \""
-          << ctx.architecture() << "\", \"model_type\": \"" << (qc.dense ? "qwen3_5" : "qwen4_exp")
+          << ctx.architecture() << "\", \"model_type\": \"" << qc.family
           << "\", \"activation_dtype\": \"" << act_name(qo.act)
           << "\", \"prompt_tokens\": " << prompt.size() << ", \"generated\": [" << ids_str(generated)
           << "], \"teacher_forced\": " << (forced.empty() ? "false" : "true") << ", \"positions\": " << positions
           << ", \"load_s\": " << load_s << ", \"compile_s\": " << compile_s << ", \"chunk\": " << qo.chunk
           << ", \"prefill\": \"" << (qo.layer_prefill ? "batch" : "token") << "\", \"prefill_compile_s\": "
-          << prefill_compile_s << ", \"prefill_gpu_s\": " << prefill_gpu_s << ", \"prefill_chunk_fetches\": "
-          << model.chunk_fetches() << ",\"ngram_cpu_workers\":" << model.ngram_cpu_workers() << ",\"ngram_head_tasks\":" << model.ngram_head_tasks() << ", \"prefill_logits_sha256\": \"" << prefill_logits_sha
+          << prefill_compile_s << ", \"prefill_gpu_s\": " << prefill_gpu_s
+          << (xs ? ", \"expert_streaming_prefill\": " + xs_prefill : std::string()) << ", \"prefill_chunk_fetches\": "
+          << model.chunk_fetches() << ", \"optimistic_steps\": " << model.optimistic_steps() << ", \"optimistic_replays\": " << model.optimistic_replays() << ",\"ngram_cpu_workers\":" << model.ngram_cpu_workers() << ",\"ngram_head_tasks\":" << model.ngram_head_tasks() << ", \"prefill_logits_sha256\": \"" << prefill_logits_sha
           << "\", \"prefill_streams_sha256\": \"" << prefill_streams_sha << "\""
           << ", \"prefill_s\": " << prefill_s << ", \"prefill_ngram_s\": " << ngram_s
           << ", \"decode_ms_per_token_median\": " << dmed
@@ -494,6 +501,7 @@ int main(int argc, char** argv) {
       }
       model.reset();
       model.reset_profile();   // SUC_DS4_PROFILE: the prompt's prefill only, not the warm-up chunk
+      if (xs && rf.expert_cold_start) xs->drop_unpinned();
       if (xs) xs->reset_stats();
       const double compile_s = ctx.compile_seconds();
       uint32_t next = 0;
@@ -513,6 +521,7 @@ int main(int argc, char** argv) {
       const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count();
       const double prefill_compile_s = ctx.compile_seconds() - compile_s;   // pipelines first used by the prefill
       const double prefill_gpu_s = model.last_gpu_seconds();
+      const std::string xs_prefill = xs ? xs->stats_json() : std::string();   // the prompt's share of the stream stats
       if (const auto prof = model.profile(); !prof.empty()) {   // SUC_DS4_PROFILE=1: the prefill's stages
         for (const auto& r : prof)
           std::fprintf(stderr, "prefill profile %-24s GPU %9.3f ms total, %8.1f command buffers\n", r.stage.c_str(),
@@ -606,8 +615,10 @@ int main(int argc, char** argv) {
           << "], \"teacher_forced\": " << (forced.empty() ? "false" : "true") << ", \"positions\": " << positions
           << ", \"load_s\": " << load_s << ", \"compile_s\": " << compile_s << ", \"chunk\": " << dopt.chunk
           << ", \"prefill\": \"" << (dopt.layer_prefill ? "batch" : "token") << "\", \"prefill_compile_s\": "
-          << prefill_compile_s << ", \"prefill_gpu_s\": " << prefill_gpu_s << ", \"prefill_chunk_fetches\": "
-          << model.chunk_fetches() << ", \"prefill_logits_sha256\": \"" << prefill_logits_sha
+          << prefill_compile_s << ", \"prefill_gpu_s\": " << prefill_gpu_s
+          << (xs ? ", \"expert_streaming_prefill\": " + xs_prefill : std::string()) << ", \"prefill_chunk_fetches\": "
+          << model.chunk_fetches() << ", \"optimistic_steps\": " << model.optimistic_steps()
+          << ", \"optimistic_replays\": " << model.optimistic_replays() << ", \"prefill_logits_sha256\": \"" << prefill_logits_sha
           << "\", \"prefill_streams_sha256\": \"" << prefill_streams_sha << "\""
           << ", \"prefill_s\": " << prefill_s << ", \"decode_ms_per_token_median\": " << dmed
           << ", \"decode_gpu_ms_per_token_median\": " << dgpu << ", \"decode_encode_ms_per_token_median\": " << denc
@@ -828,7 +839,8 @@ int main(int argc, char** argv) {
         << ", \"max_context\": " << mo.max_context << ", \"phys_footprint\": " << pm.phys_footprint
         << ", \"resident\": " << pm.resident << ", \"resident_peak\": " << pm.resident_peak
         << "}, \"suc_projections\": " << model.suc_projections() << ", \"other_projections\": "
-        << model.other_projections();
+        << model.other_projections() << ", \"optimistic_steps\": " << model.optimistic_steps()
+        << ", \"optimistic_replays\": " << model.optimistic_replays();
       o << ", \"lookup_verification\": {\"window\":" << lookup_window << ",\"batches\":" << lookup_stats.batches
         << ",\"proposed\":" << lookup_stats.proposed << ",\"accepted\":" << lookup_stats.accepted
         << ",\"seconds\":" << lookup_stats.seconds << ",\"experimental_rounding\":true}";

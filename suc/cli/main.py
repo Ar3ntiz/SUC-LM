@@ -12,6 +12,21 @@ def main(argv: list[str] | None = None) -> None:
     bench.add_argument("config")
     analyze = sub.add_parser("analyze", help="run the Phase 1 weight-structure analysis from a YAML config")
     analyze.add_argument("config")
+    spectra = sub.add_parser("analyze-spectra", help="LittleBit L0: singular spectra, decay exponent and low-rank "
+                                                     "binary break-even of every eligible linear (or a synthetic run)")
+    spectra.add_argument("config")
+    lrb = sub.add_parser("analyze-lrb", help="LittleBit L1: per-tensor survey (rel. MSE / substitution KL) or encode "
+                                             "timing of the low-rank binary codec lrb")
+    lrb.add_argument("config")
+    qat = sub.add_parser("build-qat-corpus", help="LittleBit L2: build (or resume) the disjoint QAT token corpus "
+                                                  "(CPU only)")
+    qat.add_argument("config")
+    dev = sub.add_parser("eval-domains", help="QAT v2: per-domain PPL / KL / top-1 of a model vs its BF16 reference "
+                                              "on the held-out per-domain eval set (reference targets on disk)")
+    dev.add_argument("config")
+    lqat = sub.add_parser("qat", help="LittleBit L2: block-streamed latent QAT (+ e2e KL) of a model, resumable")
+    lqat.add_argument("config")
+    lqat.add_argument("--init-only", action="store_true", help="only precompute the lrb init cache (CPU device)")
     calibrate = sub.add_parser("calibrate", help="run Phase 2 calibration and sensitivity from a YAML config")
     calibrate.add_argument("config")
     quantize = sub.add_parser("quantize", help="quality track: encode a model with each codec and evaluate it")
@@ -72,6 +87,26 @@ def main(argv: list[str] | None = None) -> None:
 
         for path in run_analysis(args.config):
             print(path)
+    elif args.command == "analyze-spectra":
+        from suc.analysis.spectra import run_spectra
+
+        print(run_spectra(args.config))
+    elif args.command == "analyze-lrb":
+        from suc.analysis.lrb_survey import run_lrb
+
+        print(run_lrb(args.config))
+    elif args.command == "build-qat-corpus":
+        from suc.data.qat_corpus import run_qat_corpus
+
+        print(run_qat_corpus(args.config))
+    elif args.command == "eval-domains":
+        from suc.evaluation.domain_eval import run_domain_eval
+
+        print(run_domain_eval(args.config))
+    elif args.command == "qat":
+        from suc.quant.qat_run import run_latent_qat
+
+        print(run_latent_qat(args.config, init_only=args.init_only))
     elif args.command == "calibrate":
         from suc.analysis.calibrate import run_calibration
 

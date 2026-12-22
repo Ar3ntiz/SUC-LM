@@ -2,6 +2,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/dist/SUC Studio.app"
+BUNDLE_ID=local.sucstudio.universal.app
+if [[ "${SUC_STUDIO_VARIANT:-}" == qwen4dev ]]; then APP="$ROOT/dist/SUCStudio-Qwen4-dev.app"; BUNDLE_ID=local.sucstudio.qwen4dev.app; fi
 plutil -lint "$APP/Contents/Info.plist"
 codesign --verify --deep --strict "$APP"
 [[ -n "$(/usr/libexec/PlistBuddy -c 'Print NSAppleEventsUsageDescription' "$APP/Contents/Info.plist")" ]]
@@ -17,6 +19,6 @@ for bin in "$APP/Contents/MacOS/SUC Studio" "$APP/Contents/Helpers/"*; do
     echo "Unexpected external dependency" >&2; exit 1
   fi
 done
-[[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Contents/Info.plist")" == local.sucstudio.universal.app ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Contents/Info.plist")" == "$BUNDLE_ID" ]]
 [[ -s "$APP/Contents/Resources/USAGE.md" && -s "$APP/Contents/Resources/USAGE.html" ]]
 echo 'Universal bundle verification passed (app/helpers: arm64+x86_64; engine: arm64).'

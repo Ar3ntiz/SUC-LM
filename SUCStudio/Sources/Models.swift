@@ -3,11 +3,20 @@ import CoreFoundation
 
 // Keep this capability in the core so UI, routing and engine launch agree.
 enum StudioPlatform {
+    #if SUC_QWEN4_DEV
+    // Side-by-side developer build (scripts/build.sh with SUC_STUDIO_VARIANT=qwen4dev): own name, data directory and
+    // keychain services, so it never reads or writes the installed app's sessions, settings or credentials.
+    static let name = "SUCStudio-Qwen4-dev"
+    static let dataDirectory = "SUCStudio-Qwen4-dev"
+    static let keychainPrefix = "local.sucstudio.qwen4dev"
+    #else
     static let name = "SUC Studio"
-    static let defaultContext = 16000
-    static let version = "1.4.9.05"
     // Keep the tested Universal identity and existing user data across the product rename.
     static let dataDirectory = "SUC Studio Universal Preview"
+    static let keychainPrefix = "local.sucstudio.universal"
+    #endif
+    static let defaultContext = 16000
+    static let version = "1.5.1"
     #if arch(arm64) && !SUC_REMOTE_ONLY
     static let localInferenceAvailable = true
     #else
@@ -75,6 +84,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var kind: String?
     // Reconstruct exactly the same attachment text for later turns and exports.
     var modelContent: String {
+        if kind=="tool_result" {return ToolOutputProjection.content(text,id:id)}
         if kind=="superseded_action" {return "[Harness: this proposed tool action was NOT executed because a user update arrived. Reconsider it using the following user message.]\n"+text}
         guard let files = attachments, !files.isEmpty else { return text }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
@@ -519,7 +529,12 @@ struct Archive: Codable {
     var sessions: [ChatSession] = []
     var settings = AppSettings()
     mutating func recoverInterrupted() {
-        if settings.routines != nil { for i in settings.routines!.indices where settings.routines![i].status == "In esecuzione" { settings.routines![i].status = "Interrotta al riavvio"; settings.routines![i].history.append(RoutineRun(state:"interrupted",detail:"App chiusa durante la routine; nessun reinvio automatico.")) } }
+        if settings.routines != nil {
+            for i in settings.routines!.indices where ["In esecuzione", "Attende approvazione nella chat"].contains(settings.routines![i].status) {
+                settings.routines![i].status = "Interrotta al riavvio"
+                settings.routines![i].history.append(RoutineRun(state:"interrupted",detail:"App chiusa durante la routine; nessun reinvio automatico."))
+            }
+        }
         for i in sessions.indices {
             if sessions[i].actions != nil {
                 for j in sessions[i].actions!.indices where sessions[i].actions![j].state=="running" {
@@ -621,5 +636,49 @@ struct StudioRoutine: Codable, Identifiable {
     mutating func advance(after now: Date) {
         if isRepeating, let next=nextOccurrence(after:now) {nextRun=next}
         else {enabled=false} // one shot, persisted before dispatch; no replay after relaunch
+    }
+}
+
+/// A wire-only preview: the archived text and action record remain untouched.
+enum ToolOutputProjection {
+    static let maxJSONBytes=8192
+    private final class Entry:NSObject {
+        let original:String,preview:String
+        init(_ original:String,_ preview:String){self.original=original;self.preview=preview}
+    }
+    private static let cache:NSCache<NSString,Entry> = {
+        let value=NSCache<NSString,Entry>();value.countLimit=128;value.totalCostLimit=64*1024*1024;return value
+    }()
+    static func content(_ text:String,id:UUID)->String {
+        guard text.utf8.count>maxJSONBytes else{return command(text)}
+        let key=id.uuidString as NSString
+        if let entry=cache.object(forKey:key),entry.original==text {return entry.preview}
+        let preview=command(text)
+        cache.setObject(Entry(text,preview),forKey:key,cost:text.utf8.count+preview.utf8.count)
+        return preview
+    }
+    static func command(_ text:String)->String {
+        guard let brace=text.firstIndex(of:"{"),
+              let data=String(text[brace...]).data(using:.utf8),
+              var value=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+              value["job_id"] is String,data.count>maxJSONBytes else{return text}
+        let field=value["output_offset"] is NSNumber ? "output":value["result"] is String ? "result":"error"
+        guard let output=value[field] as? String else{return text}
+        let prefix=String(text[..<brace]),scalars=Array(output.unicodeScalars)
+        var keep=min(scalars.count,2560)
+        repeat {
+            let head=keep/4,tail=keep-head
+            let preview=String(String.UnicodeScalarView(scalars.prefix(head)))+"\n[... output omitted from model preview ...]\n"+String(String.UnicodeScalarView(scalars.suffix(tail)))
+            value[field]=preview
+            value["model_output_truncated"]=true
+            value["model_output_omitted_bytes"]=max(0,output.utf8.count-String(String.UnicodeScalarView(scalars.prefix(head))).utf8.count-String(String.UnicodeScalarView(scalars.suffix(tail))).utf8.count)
+            value["model_output_notice"]="Preview only. The action log retains the captured output. Original byte cursors describe the captured chunk, not this preview. Narrow or filter future commands; do not repeat a failing command just to recover omitted output."
+            if field != "output" {
+                value["model_output_notice"]="Preview only, not the complete MCP result. The action log retains the original. While this job is retained, read exact fragments without executing the tool again: mcp_status(job_id, result_offset:0, result_limit:1000). Offsets count Unicode scalars; use next_result_offset. Narrow future tool requests instead of dumping the entire result into context."
+            }
+            guard let encoded=try? JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]) else{return text}
+            if encoded.count<=maxJSONBytes || keep==0 {return prefix+String(decoding:encoded,as:UTF8.self)}
+            keep/=2
+        } while true
     }
 }

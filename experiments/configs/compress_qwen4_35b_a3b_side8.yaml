@@ -1,0 +1,46 @@
+# suc compress, Qwen/Qwen4-35B-A3B (model_type qwen4_moe = the qwen4_exp structure, docs/arch/qwen4_moe.md), with the
+# codec recipe of the chosen Qwen3.8-Flash-Next file (compress_qwen3.8_flash_next_side8.yaml, same family): routed
+# experts VQ G=2 K=256 rot1s + 0.5 % activation-selected column residual with one codebook set per expert stack;
+# affine 8-bit g64 attention / linear attention / shared expert / PLE key-value; affine 8-bit LM head; BF16 embedding;
+# n-gram tables row-affine 4-bit (deployment form). First SUC1 file of the family, used for the C++ acceptance
+# (bit-identical decode vs the Python runtime, KL vs BF16, chat template + suc1-server smoke): not a tuned point.
+# The checkpoint lives in the Studio's ~/Models/hf-hub (rev c93e56b); calibration sources in the default HF cache, so
+# HF_HUB_CACHE is NOT set and the snapshot is given as local_path. Studio:
+#   HF_HUB_OFFLINE=1 nohup .venv/bin/suc compress experiments/configs/compress_qwen4_35b_a3b_side8.yaml > logs/compress_qwen4_side8.log 2>&1 &
+name: compress_qwen4_35b_a3b_side8
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Users/username/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+  role: target
+calibration:
+  seq_len: 512
+  n_calibration: 512
+  n_validation: 128
+  n_ood: 64
+  mix: {natural: 0.35, code: 0.25, math: 0.2, instruction: 0.2}
+  micro_batch: 8
+plan:
+  mode: uniform
+  codec: vq_k256_g2_rot1s_xs+res0.005_activation_cols
+  allocation_unit: expert_stack
+  candidates:
+    - {kind: vq, k: 256, block_size: 2, rotate_out: false, residual_fraction: 0.005, residual_structure: columns,
+       codebook_scope: expert_stack}
+    - {kind: affine, bits: 8}
+    - {kind: bf16}
+  role_codecs:
+    affine_b8_g64: [attn_q, attn_k, attn_v, attn_o, linattn_qkv, linattn_z, linattn_out, shared_expert_gate,
+                    shared_expert_up, shared_expert_down, ple_key, ple_value]
+    bf16: [embed]
+  embedding_codec: {kind: affine, bits: 8}       # LM head (the embedding is overridden to BF16 above)
+eval:
+  seq_len: 2048
+  max_tokens: null
+  kl_sequences: 16
+ngram_codec: {kind: row_affine, bits: 4}
+finetune: null
+rotation_groups: true
+verify_tensors: 16

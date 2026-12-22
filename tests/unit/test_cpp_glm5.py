@@ -265,7 +265,9 @@ def test_streamed_layer_major_prefill(glm_file, slots, tmp_path):
     for chunk in (["--chunk", "8"], []):
         gen, rec, _ = _cpp(path, tmp_path, "--expert-budget", budget, "--prefill", "exact", *chunk, tokens=prompt,
                            steps=8)
-        assert rec["prefill_mode"] == "layer_major" and rec["chunk"] == (8 if chunk else 64)
+        # automatic exact chunk when streamed: 64, capped by the prompt length (suc::prefill_chunk, shared policy of
+        # docs/optimization/INFERENCE_1.4.7.md: the CLI plans with the actual prompt length)
+        assert rec["prefill_mode"] == "layer_major" and rec["chunk"] == (8 if chunk else min(64, len(prompt)))
         assert gen == ref[0]
         assert rec["prefill_logits_sha256"] == ref[1]["prefill_logits_sha256"]
         assert rec["prefill_hidden_sha256"] == ref[1]["prefill_hidden_sha256"]
@@ -450,3 +452,31 @@ def test_compress_output_resident_and_streamed(compressed, tmp_path):
     st = got[3]["expert_streaming"]
     assert st["pinned_experts"] > 0 and st["misses"] > 0 and st["pool_bytes"] <= budget
     assert st["pool_bytes"] < st["expert_bytes_total"]
+
+
+def test_streamed_optimistic_decode_bit_identical(glm_file, tmp_path, monkeypatch):
+    """Optimistic streamed decode on glm5_next (OptimisticDecode, suc/expert_stream.hpp: segments of layers without
+    host syncs, GPU residency check, re-run from the first missed layer with KDA conv / recurrent states restored and
+    the DSA pool counts rewound) = resident: tokens, logits and streams of every position, with top-k + 1 slots per
+    MoE layer, fixed / auto segments and every streamed layer forced to miss once per step (SUC_STREAM_FORCE_MISS=1).
+    Unset = this graph's default (off until measured)."""
+    path = glm_file["path"]
+    steps = 48   # auto: 16 plain warm-up calls, then the ABBA round (24 calls, 12 optimistic)
+    resident = _rows(path, tmp_path, steps=steps)
+    slot, layers = _slot_bytes(path, tmp_path)
+    budget = str(layers * 3 * slot)
+    for seg, force in (("1", "0"), ("3", "0"), ("auto", "0"), ("3", "1"), ("1", "1")):
+        monkeypatch.setenv("SUC_STREAM_OPTIMISTIC", seg)
+        monkeypatch.setenv("SUC_STREAM_FORCE_MISS", force)
+        got = _rows(path, tmp_path, "--expert-budget", budget, steps=steps)
+        assert got[0] == resident[0], (seg, force)
+        assert np.array_equal(got[1], resident[1]) and np.array_equal(got[2], resident[2]), (seg, force)
+        rec = got[3]
+        assert rec["optimistic_steps"] >= (12 if seg == "auto" else steps - 1), (seg, force, rec["optimistic_steps"])
+        assert rec["optimistic_replays"] > 0 and rec["expert_streaming"]["misses"] > 0, (seg, force)
+        if force == "1":
+            assert rec["optimistic_replays"] >= rec["optimistic_steps"], (seg, force)
+    monkeypatch.delenv("SUC_STREAM_OPTIMISTIC", raising=False)
+    monkeypatch.delenv("SUC_STREAM_FORCE_MISS", raising=False)
+    got = _rows(path, tmp_path, "--expert-budget", budget, steps=steps)
+    assert got[0] == resident[0] and got[3]["optimistic_steps"] == 0   # default off for this graph

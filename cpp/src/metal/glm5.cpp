@@ -48,6 +48,9 @@ const char* msl_of(DType t) {
 DType dtype_of(Act a) { return a == Act::BF16 ? DType::BF16 : a == Act::F16 ? DType::F16 : DType::F32; }
 
 void barrier(MTL::ComputeCommandEncoder* enc) { enc->memoryBarrier(MTL::BarrierScopeBuffers); }
+
+// optimistic streamed decode when $SUC_STREAM_OPTIMISTIC is unset (docs/optimization/OPTIMISTIC_DECODE_ALL_MODELS.md)
+constexpr bool kGlm5OptimisticDefault = false;
 // Simdgroups (row blocks) per threadgroup of the affine gemv when its columns are not split (BN = 1); bit-identical for
 // any value. Default 4 (M1 Ultra, DeepSeek V1: 1 -> 49.2, 2 -> 46.8, 4 -> 45.6, 8 -> 46.4 ms/token;
 // docs/decode_speed_vs_ds4.md §8); SUC_AFFINE_SG overrides it.
@@ -307,6 +310,11 @@ struct Glm5Model::Impl {
   bool have_logits = false;
   double gpu_s = 0.0, encode_s = 0.0, split_gpu_s = 0.0;
   MTL::CommandBuffer* cur_cb = nullptr;
+  std::unique_ptr<PipelinedSync> psync;   // streamed decode: pipelined host syncs (nullptr: SUC_STREAM_PIPELINE=0)
+  // optimistic streamed decode (suc/expert_stream.hpp): layer states = KDA conv / recurrent (backed up / restored);
+  // DSA latents, indexer rows and k-pools are written per position; host state npools rewound on a re-run
+  OptimisticDecode od;
+  std::vector<std::size_t> od_npools;   // npools at the start of the optimistic step
   uint64_t arena_bytes = 0, kv_bytes = 0, state_bytes = 0, copied_bytes = 0;
   float eps = 0.0f, hc_eps = 0.0f;
 
@@ -390,7 +398,7 @@ struct Glm5Model::Impl {
     if (t.shape.size() != 2 || t.shape[0] != out || t.shape[1] != in)
       fail(name + ": unexpected shape, expected (" + std::to_string(out) + ", " + std::to_string(in) + ")");
     const std::string& rep = t.representation_type;
-    if (rep == "vq" || rep == "additive" || rep == "tcq") {
+    if (rep == "vq" || rep == "additive" || rep == "tcq" || rep == "lrb") {
       if (!allow_suc) fail(name + ": SUC codes cannot serve an embedding gather");
       Mat m;
       m.name = name;
@@ -1070,8 +1078,12 @@ struct Glm5Model::Impl {
   // MoE on xn (D) -> mo (D). Streamed experts: enc (and cur_cb) are replaced by the host sync.
   void moe(MTL::ComputeCommandEncoder*& enc, const Layer& L, std::size_t l) {
     const std::size_t K = cfg.top_k;
-    moe_pre(enc, L, R(xk), R(sh), R(eidx), R(ew));
-    if (opt.expert_stream) {   // host sync: fetch the routed experts into the slot pool (and prefetch a guess)
+    const bool optm = od.active() && L.stream_layer >= 0;
+    const BufRef ei = optm ? od.eidx(l) : R(eidx);   // optimistic: every layer's routing kept for the host
+    moe_pre(enc, L, R(xk), R(sh), ei, R(ew));
+    if (optm) {   // no host sync: flag the first layer whose routed experts are not all resident
+      od.encode_miss_check(*ctx, enc, l, opt.expert_stream->resident_flags(L.stream_layer));
+    } else if (opt.expert_stream) {   // host sync: fetch the routed experts into the slot pool (and prefetch a guess)
       ExpertStream& xs = *opt.expert_stream;
       const Layer* nxt = nullptr;
       if (xs.options().prefetch)
@@ -1082,11 +1094,18 @@ struct Glm5Model::Impl {
         barrier(enc);
         route(enc, *nxt, R(pgates), R(peidx), R(pew));
       }
-      split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s);
-      xs.fetch(L.stream_layer, static_cast<const uint32_t*>(eidx->contents()), K);
-      if (nxt) xs.prefetch(nxt->stream_layer, static_cast<const uint32_t*>(peidx->contents()), K);
+      auto host = [this, &xs, &L, nxt, K]() {
+        xs.fetch(L.stream_layer, static_cast<const uint32_t*>(eidx->contents()), K);
+        if (nxt) xs.prefetch(nxt->stream_layer, static_cast<const uint32_t*>(peidx->contents()), K);
+      };
+      if (psync && !prof) {
+        psync->split(cur_cb, enc, host, &split_gpu_s);
+      } else {
+        split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s);
+        host();
+      }
     }
-    moe_post(enc, L, R(xk), R(sh), R(eidx), R(ew));
+    moe_post(enc, L, R(xk), R(sh), ei, R(ew));
   }
 
   // embedding of the token in slot `slot` -> hc identical streams at `out`
@@ -1157,9 +1176,32 @@ struct Glm5Model::Impl {
 
   // One decode step for the token in slot `slot` at position p.
   void encode_step(MTL::ComputeCommandEncoder*& enc, std::size_t slot, std::size_t p, bool with_logits) {
+    encode_step_layers(enc, slot, p, 0, cfg.layers, with_logits);
+  }
+  // One decode step as optimistic segments (OptimisticDecode::step); returns after the step completed.
+  void step_optimistic(std::size_t slot, std::size_t p, bool with_logits) {
+    const std::size_t K = cfg.top_k;
+    std::vector<char> streamed(cfg.layers, 0);
+    for (std::size_t l = 0; l < cfg.layers; ++l) streamed[l] = layers[l].sparse && layers[l].stream_layer >= 0;
+    od_npools = npools;
+    ExpertStream& xs = *opt.expert_stream;
+    od.step(*ctx, xs, streamed,
+            [&](MTL::CommandBuffer* cb, MTL::ComputeCommandEncoder*& enc, std::size_t l0, std::size_t l1) {
+              cur_cb = cb;
+              encode_step_layers(enc, slot, p, l0, l1, with_logits);
+            },
+            [&](std::size_t l, const uint32_t* ids) { xs.fetch(layers[l].stream_layer, ids, K); },
+            [&](std::size_t m) {
+              std::copy(od_npools.begin() + long(m), od_npools.end(), npools.begin() + long(m));
+            },
+            &split_gpu_s);
+  }
+  // Layers [l0, l1) of a decode step (l0 = 0: the embedding first; l1 = layers: the logits when with_logits).
+  void encode_step_layers(MTL::ComputeCommandEncoder*& enc, std::size_t slot, std::size_t p, std::size_t l0,
+                          std::size_t l1, bool with_logits) {
     const std::size_t W = cfg.stream(), a = as();
-    encode_embed(enc, slot, R(hs));
-    for (std::size_t l = 0; l < cfg.layers; ++l) {
+    if (l0 == 0) encode_embed(enc, slot, R(hs));
+    for (std::size_t l = l0; l < l1; ++l) {
       Layer& L = layers[l];
       const BufRef x = R(hs, l * W * a), xo = R(hs, (l + 1) * W * a);
       encode_layer_head(enc, l, p, x, R(xa), R(coef_f));
@@ -1171,7 +1213,7 @@ struct Glm5Model::Impl {
       }
       hc_post(enc, R(mo), R(xa), R(coef_f), xo);
     }
-    if (with_logits) encode_logits(enc, R(hs, cfg.layers * W * a));
+    if (with_logits && l1 == cfg.layers) encode_logits(enc, R(hs, cfg.layers * W * a));
   }
 
   // Layer-major prefill of the n tokens in slots [0, n) at positions p0, p0 + 1, ... (streamed experts, n > 1).
@@ -2103,7 +2145,15 @@ Glm5Model::Glm5Model(Context& ctx, const MappedFile& mf, const Glm5Options& opt)
                                                     });
     }
   }
-  if (opt.expert_stream) opt.expert_stream->finalize();
+  if (opt.expert_stream) {
+    opt.expert_stream->finalize();
+    if (stream_pipeline_enabled()) m.psync = std::make_unique<PipelinedSync>(ctx);
+    if (m.od.configure(ctx, c.layers, c.top_k, m.psync != nullptr, kGlm5OptimisticDefault, "glm5_next"))
+      for (std::size_t l = 0; l < c.layers; ++l) {   // the buffers a decode step updates in place (KDA layers)
+        m.od.add_state(ctx, l, m.layers[l].conv_state.get());
+        m.od.add_state(ctx, l, m.layers[l].rec_state.get());
+      }
+  }
   m.fast_ok = opt.chunk > 1 && D <= 4096 && Impl::rms_tpg(D) <= 1024;
   if (const char* e = std::getenv("SUC_GLM_PROFILE")) m.prof = e[0] && e[0] != '0';
 
@@ -2241,6 +2291,8 @@ Glm5Model::~Glm5Model() = default;
 
 const Glm5Config& Glm5Model::config() const { return p_->cfg; }
 std::size_t Glm5Model::position() const { return p_->pos; }
+uint64_t Glm5Model::optimistic_steps() const { return p_->od.steps(); }
+uint64_t Glm5Model::optimistic_replays() const { return p_->od.replays(); }
 uint64_t Glm5Model::chunk_fetches() const { return p_->chunk_fetches; }
 void Glm5Model::reset() { p_->zero_states(); }
 double Glm5Model::last_gpu_seconds() const { return p_->gpu_s; }
@@ -2264,6 +2316,14 @@ uint32_t Glm5Model::forward(const std::vector<uint32_t>& tokens, bool with_logit
     for (std::size_t i = 0; i < n; ++i)
       for (std::size_t h = 0; h < c.hc; ++h) tk[i * c.hc + h] = tokens[s0 + i];
     const auto t_enc = std::chrono::steady_clock::now();
+    const bool steps = !(m.fast() && n > 1) && !(m.opt.expert_stream && m.ring && n > 1);   // decode steps
+    const bool use_opt = steps && !m.prof && m.od.enabled() && m.od.pick();
+    if (use_opt) {   // optimistic streamed decode steps (own command buffers)
+      m.split_gpu_s = 0.0;
+      for (std::size_t i = 0; i < n; ++i) m.step_optimistic(i, m.pos + i, with_logits && last_chunk && i + 1 == n);
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.gpu_s += m.split_gpu_s;
+    } else {
     MTL::CommandBuffer* cb = m.ctx->queue()->commandBuffer();
     MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
     m.cur_cb = cb;
@@ -2280,10 +2340,15 @@ uint32_t Glm5Model::forward(const std::vector<uint32_t>& tokens, bool with_logit
       }
     }
     cb = m.cur_cb;
-    enc->endEncoding();
-    m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
-    cb->commit();
-    cb->waitUntilCompleted();
+    if (m.psync && m.psync->pending()) {
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.psync->finish(cb, enc, &m.split_gpu_s);
+    } else {
+      enc->endEncoding();
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      cb->commit();
+      cb->waitUntilCompleted();
+    }
     if (cb->status() != MTL::CommandBufferStatusCompleted) {
       auto* e = cb->error();
       fail("command buffer failed: " + std::string(e ? e->localizedDescription()->utf8String() : "?"));
@@ -2291,6 +2356,9 @@ uint32_t Glm5Model::forward(const std::vector<uint32_t>& tokens, bool with_logit
     m.gpu_s += m.split_gpu_s + cb->GPUEndTime() - cb->GPUStartTime();
     if (m.prof && m.prof_label) m.prof_acc[m.prof_label] += cb->GPUEndTime() - cb->GPUStartTime();
     m.prof_label = nullptr;
+    }
+    if (steps && m.od.is_auto() && !m.prof)   // auto: per-token wall time of the mode this call used
+      m.od.record(use_opt, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count() / double(n));
     if (m.rows_out) {
       const std::size_t V = c.vocab, o = m.rows_out->size();
       m.rows_out->resize(o + n * V);

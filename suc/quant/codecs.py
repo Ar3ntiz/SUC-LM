@@ -41,7 +41,7 @@ from suc.quant.hadamard import rht, rht_inverse, rotate_weight, supported_size, 
 from suc.quant.kmeans import _update, kmeans, nearest
 
 METADATA_BITS = 512  # 64 bytes per tensor descriptor
-_SCALE_KEYS = ("row_scales", "scales", "biases")
+_SCALE_KEYS = ("row_scales", "scales", "biases", "h", "g", "l")   # h, g, l: lrb fp16 vectors
 
 
 @dataclass
@@ -53,10 +53,14 @@ class Encoded:
 
     def bits(self) -> dict:
         a, p = self.arrays, self.params
-        if "weight" in a:  # raw payload (bf16 identity)
+        if "stored_bits" in p:  # a tensor held decoded but accounted as stored (frozen SUC1 tensors, qat_engine)
+            idx = p["stored_bits"]
+        elif "weight" in a:  # raw payload (bf16 identity)
             idx = a["weight"].size * a["weight"].itemsize * 8
         elif "codes" in a:  # native MXFP4: packed E2M1 bytes, two codes per byte
             idx = a["codes"].size * a["codes"].itemsize * 8
+        elif "u_sign" in a:  # low-rank binary (suc.quant.lowrank_binary): packed sign words incl. row padding
+            idx = 32 * (a["u_sign"].size + a["vt_sign"].size)
         elif "stream_bits" in p:  # trellis (suc.quant.trellis): the packed tail-biting bitstream, not the containers
             idx = p["stream_bits"]
         else:
@@ -559,12 +563,15 @@ _KINDS = {"bf16": BF16Codec, "affine": AffineRTN, "scalar": ScalarCodebook, "vq"
 
 
 def make_codec(cfg: dict) -> Codec:
-    """Build a codec from {"kind": "bf16"|"affine"|"scalar"|"vq"|"additive"|"mxfp4"|"tcq", **constructor params}."""
+    """Build a codec from {"kind": "bf16"|"affine"|"scalar"|"vq"|"additive"|"mxfp4"|"tcq"|"lrb", **constructor params}."""
     cfg = dict(cfg)
     kind = cfg.pop("kind", None)
     if kind == "tcq":    # lazy: suc.quant.trellis imports this module
         from suc.quant.trellis import TrellisCodec
         return TrellisCodec(**cfg)
+    if kind == "lrb":    # lazy: suc.quant.lowrank_binary imports this module
+        from suc.quant.lowrank_binary import lrb_from_config
+        return lrb_from_config(cfg)
     if kind not in _KINDS:
         raise ValueError(f"unknown codec kind {kind!r}; expected one of {sorted(_KINDS)}")
     try:

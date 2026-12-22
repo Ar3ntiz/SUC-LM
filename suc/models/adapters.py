@@ -228,6 +228,14 @@ class Qwen3Adapter(ArchitectureAdapter):
     family = "qwen3"
 
 
+class LlamaAdapter(ArchitectureAdapter):
+    """Llama / Llama-2 (dense, GQA or MHA): the base Qwen3 table without q/k-norm. Minimal adapter for weight reading
+    (LittleBit L0 spectra, L2 protocol check); no runtime support. Old checkpoints may carry the
+    rotary_emb.inv_freq buffer, which is not a ".weight" and is ignored by validate()."""
+
+    family = "llama"
+
+
 class Qwen3MoeAdapter(ArchitectureAdapter):
     """Qwen3-MoE: routed experts, no shared expert; some layers may be dense
     (`mlp_only_layers`, `decoder_sparse_step`), mirroring mlx_lm.models.qwen3_moe."""
@@ -426,6 +434,16 @@ class Qwen4ExpAdapter(ArchitectureAdapter):
         want = len(t.get("ple_layer_ids") or []) * int(t.get("split_ngram_parts", 0))
         if len(tables) != want:
             raise ValueError(f"{self.family} checkpoint invalid:\n  n-gram table shards {len(tables)} != expected {want}")
+
+
+class Qwen4MoeAdapter(Qwen4ExpAdapter):
+    """qwen4_moe (Qwen/Qwen4-35B-A3B; HF Qwen4MoeForConditionalGeneration), docs/arch/qwen4_moe.md.
+
+    The released Qwen4 family has exactly the qwen4_exp structure: same config schema (only sizes differ: hidden 2048,
+    40 layers, 256 experts top-8, hc_lowrank 256, 10 M-row n-gram heads), same HF tensor names, same hashing
+    constants; the MLX model is suc.models.mlx_qwen4_exp. Namespaces, roles and eligible flags are qwen4_exp's."""
+
+    family = "qwen4_moe"
 
 
 class Qwen35Adapter(Qwen4ExpAdapter):
@@ -905,8 +923,10 @@ class Glm5NextAdapter(ArchitectureAdapter):
 
 _REGISTRY: dict[str, type[ArchitectureAdapter]] = {
     "qwen3": Qwen3Adapter,
+    "llama": LlamaAdapter,
     "qwen3_moe": Qwen3MoeAdapter,
     "qwen4_exp": Qwen4ExpAdapter,
+    "qwen4_moe": Qwen4MoeAdapter,
     "qwen3_5": Qwen35Adapter,
     "deepseek_v4": DeepseekV4Adapter,
     "glm5_next": Glm5NextAdapter,

@@ -355,6 +355,10 @@ def module_from_encoded(e: Encoded, bias: mx.array | None = None) -> SucLinear:
         from suc.kernels.mxfp4 import MXFP4Linear
 
         return MXFP4Linear.from_encoded(e, bias=bias)
+    if e.codec.startswith("lrb_"):          # low-rank binary (suc.quant.lowrank_binary): the lrb kernels
+        from suc.kernels.lrb_matmul import LrbLinear
+
+        return LrbLinear(e, bias=bias)
     if _is_residual(e):
         base = e.base()
         lin = SucLinear.from_encoded(base)   # validates the base kind, packs the indices

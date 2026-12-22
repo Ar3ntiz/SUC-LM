@@ -77,8 +77,10 @@ struct TilePlan {
 };
 // alpha >= 0 replaces the default 0.3 (batched prefill on the simdgroup-matrix tiles: a row costs less); $SUC_TILE_ALPHA
 // overrides both.
+// fixed_bt > 0: that tile height (a subset of rows, e.g. one streamed fetch group, tiled as the whole set it belongs
+// to: the same bt, hence the same tile kernels and bits).
 TilePlan plan_tiles(const std::vector<std::pair<uint32_t, uint32_t>>& rows, std::size_t max_bt,
-                    const std::vector<uint32_t>* rank = nullptr, double alpha = -1.0);
+                    const std::vector<uint32_t>* rank = nullptr, double alpha = -1.0, std::size_t fixed_bt = 0);
 // Runs of consecutive tiles of one expert (host teidx of `count` tiles), each of at most max_tiles tiles: (first tile,
 // tiles) pairs, for the run-merging GEMM tile kernels of the batched prefill (an expert's weights decoded once per run).
 std::vector<std::pair<uint32_t, uint32_t>> tile_runs(const uint32_t* teidx, std::size_t count, std::size_t max_tiles);
@@ -119,6 +121,15 @@ class SwitchLinear {
   // Trellis-coded experts (representation tcq, = SucSwitchLinear with tcq params): one TcqLayout for the stack, the
   // kernels suc_tcq_switch_* (Stacked) / suc_tcq_switch_*_tab (Table, Streamed); no codebooks.
   bool tcq() const { return tcq_; }
+  // Low-rank binary experts (representation lrb, = suc.kernels.lrb_matmul.LrbSwitchLinear): one LrbLayout for the stack,
+  // every routed row its own tile on the "tg" kernels (suc_lrb_switch_tg_tab: the five arrays read in place through
+  // per-stage offset tables), t in Workspace::y32; Table layout only (not streamed), no rotation, no residual.
+  bool lrb() const { return lrb_; }
+  // Affine experts (representation affine, the MLX affine layout of format.md §10: = the decoded weight T(q·s + b) the
+  // Python runtime gathers): packed indices / scales / biases read in place through a per-expert offset table, one
+  // suc_switch_affine_tab launch (tile t of bt rows through expert teidx[t]; every row = suc_gemv_affine on that row,
+  // MLX gemv order), so any tile height is row-exact. Table layout only (not streamed), no rotation, no residual.
+  bool affine() const { return affine_; }
   bool shared_codebooks() const { return !cbe_; }        // CBE = 0: one codebook set serves every expert
   bool rotate_in() const { return rot_in_; }
   bool rotate_out() const { return rot_out_; }
@@ -167,6 +178,15 @@ class SwitchLinear {
                        bool inverse, Act xa, Act ya) const;
   void encode_kernel(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef eidx, BufRef y, std::size_t N,
                      Act xa, Act ya, const Tiles* tiles = nullptr) const;
+  // lrb: stage 1 (t = ws.y32) or 2 (y) of lrb_gather_matmul_metal(tile = 1) over the N routed rows
+  void encode_lrb_stage(Context& ctx, MTL::ComputeCommandEncoder* enc, int stage, BufRef x, BufRef eidx, BufRef y,
+                        std::size_t N, Act act, Workspace& ws) const;
+  void build_lrb(Context& ctx, const MappedFile& mf, const std::vector<const TensorDesc*>& ts,
+                 const std::vector<uint8_t>& empty, StackLayout layout);
+  void build_affine(Context& ctx, const MappedFile& mf, const std::vector<const TensorDesc*>& ts,
+                    const std::vector<uint8_t>& empty, StackLayout layout);
+  void encode_affine(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef teidx, BufRef y,
+                     std::size_t tiles, std::size_t bt, Act act) const;
   void encode_column_residual(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef eidx, BufRef y32,
                               BufRef y, std::size_t N, Act act, bool masked = false) const;
 
@@ -177,6 +197,14 @@ class SwitchLinear {
   bool tcq_ = false;
   TcqLayout tcq_l_;
   BufPtr tcq_cst_;
+  bool lrb_ = false;
+  LrbLayout lrb_l_;
+  BufRef lu_, lvt_, lh_, lg_, ll_;                // lrb: base views of the experts' arrays
+  BufPtr leoff1_, leoff2_;                        // lrb: (E, 3) ulong element offsets of (vt, g, l) / (u, h, h)
+  bool affine_ = false;
+  std::size_t a_group_ = 0;
+  DType a_sdtype_ = DType::F16;
+  BufRef biases_;                                 // affine: base view of the biases (packed_ / scales_ the others)
   StackLayout layout_ = StackLayout::Stacked;
   BufRef codebooks_, packed_, scales_;
   BufPtr eoff_;                                   // Table: (E, 3) ulong element offsets (codebook, packed, scales)

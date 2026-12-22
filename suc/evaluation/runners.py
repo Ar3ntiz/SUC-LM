@@ -579,10 +579,13 @@ def load_tokenizer(model_dir: str | Path):
     """mlx-lm tokenizer whose eos_token_ids are the tokenizer's eos_token_id plus model_eos_ids(model_dir)."""
     from mlx_lm.utils import load_tokenizer as _load
 
-    tok = _load(Path(model_dir))
+    from suc.models.streaming import tokenizer_dir
+
+    tok_dir = tokenizer_dir(model_dir) or Path(model_dir)     # Qwen4: tokenizer-compat/
+    tok = _load(tok_dir)
     base = getattr(tok, "eos_token_id", None)
     ids = set(tok.eos_token_ids) | ({int(base)} if isinstance(base, int) else set()) | model_eos_ids(model_dir)
-    return _load(Path(model_dir), eos_token_ids=sorted(ids))
+    return _load(tok_dir, eos_token_ids=sorted(ids))
 
 
 def resolve_model_dir(model_cfg, need_weights: bool) -> Path:

@@ -182,6 +182,40 @@ std::vector<float> decode_base(const Suc1File& f, const TensorDesc& t, const Jso
     return w;
   }
 
+  if (rep == "lrb") {
+    // docs/format.md §5.6 (= suc.io.suc1._decode_lrb): W = sum_p diag(h_p) S_U,p diag(l_p) S_Vt,p diag(g_p), each
+    // element accumulated in double over k (paths in order), rounded once to float32; then x V with rotate_in
+    if (!pre.empty()) bad(t, "lrb with a residual is not a SUC1 representation");
+    const std::size_t r = p["rank"].as_uint();
+    const ArrayRecord &ur = arr("u_sign"), &vr = arr("vt_sign"), &hr = arr("h"), &gr = arr("g"), &lr = arr("l");
+    if (ur.packed || vr.packed || ur.dtype != DType::U32 || vr.dtype != DType::U32 || ur.shape.size() != 3)
+      bad(t, "lrb sign words must be unpacked u32 arrays");
+    const std::size_t P = ur.shape[0], wr = (r + 31) / 32, wi = (inn + 31) / 32;
+    if (r == 0 || (P != 1 && P != 2)) bad(t, "lrb rank / paths");
+    expect_shape(t, ur, {P, out, wr});
+    expect_shape(t, vr, {P, r, wi});
+    expect_shape(t, hr, {P, out});
+    expect_shape(t, gr, {P, inn});
+    expect_shape(t, lr, {P, r});
+    const auto u = array_as_u32(f, ur), v = array_as_u32(f, vr);
+    const auto h = array_as_f32(f, hr), g = array_as_f32(f, gr), l = array_as_f32(f, lr);
+    auto sgn = [](const uint32_t* row, std::size_t j) { return ((row[j >> 5] >> (j & 31)) & 1u) ? 1.0 : -1.0; };
+    std::vector<float> w(out * inn);
+    parallel_for(out, 4, [&](std::size_t o) {
+      std::vector<double> acc(inn, 0.0), a(r);
+      for (std::size_t q = 0; q < P; ++q) {
+        const uint32_t* urow = u.data() + (q * out + o) * wr;
+        for (std::size_t k = 0; k < r; ++k) a[k] = double(h[q * out + o]) * sgn(urow, k) * double(l[q * r + k]);
+        for (std::size_t k = 0; k < r; ++k) {
+          const uint32_t* vrow = v.data() + (q * r + k) * wi;
+          for (std::size_t i = 0; i < inn; ++i) acc[i] += a[k] * (sgn(vrow, i) * double(g[q * inn + i]));
+        }
+      }
+      for (std::size_t i = 0; i < inn; ++i) w[o * inn + i] = float(acc[i]);
+    });
+    if (param_bool(p, "rotate_in", false)) rht_inverse_rows(w.data(), out, inn, seed_param(t, p, "seed_in"));
+    return w;
+  }
   const ArrayRecord& rs = arr("row_scales");
   expect_shape(t, rs, {out});
   const auto s = array_as_f32(f, rs);

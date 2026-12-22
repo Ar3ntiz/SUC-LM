@@ -1,0 +1,66 @@
+# suc compress, Qwen/Qwen4-35B-A3B, trellis low tier (docs/low_tier_codec.md) at ~2.5 bpw over every allocated linear:
+# the TCQ low-bit baseline against which 1-bpw lrb QAT (LittleBit L2/L6) is judged. Same pipeline / checkout as
+# compress_qwen4_35b_a3b_side8 (calibrate + reference cloned from that run: same calibration). Routed experts: tcq
+# 1.5-bit (no residual), 2-bit and 3-bit (+0.5 % column residual), 3INST V=2 L=12 BlockLDLQ, stack-shared input
+# rotation, one codec per (layer, projection) stack; attention / linear attention / shared experts / PLE key-value:
+# tcq 2 / 3-bit, VQ g2 (~4.2) or affine 8-bit. Greedy Fisher allocation: the budget is the allocation override
+# (role_budgets over every allocated role), so compress_qwen4_35b_a3b_tcq20 and _tcq25 share calibrate / reference /
+# hessians / candidates (the scores fingerprint ignores plan.allocation) and differ only from the plan stage on.
+# Embedding + LM head affine 4-bit, n-gram tables row-affine 4-bit (as side8). Studio, sequential, MLX cache capped:
+#   HF_HUB_OFFLINE=1 nohup .venv/bin/python logs/suc_capped.py compress experiments/configs/compress_qwen4_35b_a3b_tcq25.yaml > logs/compress_qwen4_tcq25.log 2>&1 &
+name: compress_qwen4_35b_a3b_tcq25
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Users/username/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+  role: target
+calibration:
+  seq_len: 512
+  n_calibration: 512
+  n_validation: 128
+  n_ood: 64
+  mix: {natural: 0.35, code: 0.25, math: 0.2, instruction: 0.2}
+  micro_batch: 8
+plan:
+  mode: greedy
+  budget_bpw: 2.0                          # base; the actual budget is plan.allocation.role_budgets (every role)
+  allocation_unit: expert_stack
+  candidates:
+    - {kind: tcq, tcq_bits: 1.5, tcq_code: 3inst, tcq_V: 2, tcq_L: 12, rotate_out: false, ldlq: true,
+       codebook_scope: expert_stack}                                                                        # ~1.5 bpp
+    - {kind: tcq, tcq_bits: 2, tcq_code: 3inst, tcq_V: 2, tcq_L: 12, rotate_out: false, ldlq: true,
+       residual_fraction: 0.005, residual_structure: columns, codebook_scope: expert_stack}                 # ~2.2 bpp
+    - {kind: tcq, tcq_bits: 3, tcq_code: 3inst, tcq_V: 2, tcq_L: 12, rotate_out: false, ldlq: true,
+       residual_fraction: 0.005, residual_structure: columns, codebook_scope: expert_stack}                 # ~3.2 bpp
+    - {kind: tcq, tcq_bits: 2, tcq_code: 3inst, tcq_V: 2, tcq_L: 12, rotate_out: false, ldlq: true}       # ~2.0
+    - {kind: tcq, tcq_bits: 3, tcq_code: 3inst, tcq_V: 2, tcq_L: 12, rotate_out: false, ldlq: true}       # ~3.0
+    - {kind: vq, k: 256, block_size: 2, rotate_out: false, residual_fraction: 0.005, residual_structure: columns}  # ~4.2
+    - {kind: affine, bits: 8}                                                                               # 8.5
+  candidate_roles:
+    tcq_3inst_b1.5_L12_v2_rot1s_xs_ldlq: [expert_gate, expert_up, expert_down]
+    tcq_3inst_b2_L12_v2_rot1s_xs_ldlq+res0.005_activation_cols: [expert_gate, expert_up, expert_down]
+    tcq_3inst_b3_L12_v2_rot1s_xs_ldlq+res0.005_activation_cols: [expert_gate, expert_up, expert_down]
+    tcq_3inst_b2_L12_v2_rot1s_ldlq: &dense [attn_q, attn_k, attn_v, attn_o, linattn_qkv, linattn_z, linattn_out,
+                                            shared_expert_gate, shared_expert_up, shared_expert_down, ple_key, ple_value]
+    tcq_3inst_b3_L12_v2_rot1s_ldlq: *dense
+    vq_k256_g2_rot1s+res0.005_activation_cols: *dense
+    affine_b8_g64: *dense
+  embedding_codec: {kind: affine, bits: 4}
+  allocation:                             # allocation-only override (not part of the scores fingerprint)
+    role_budgets:
+      - {roles: [attn_q, attn_k, attn_v, attn_o, linattn_qkv, linattn_z, linattn_out, shared_expert_gate,
+                 shared_expert_up, shared_expert_down, ple_key, ple_value, expert_gate, expert_up, expert_down],
+         budget_bpw: 2.5}
+  fisher_sequences: 32
+  ldlq_sequences: 512                     # hessians stage: all calibration sequences
+  tcq_score_rows: 256                     # tcq candidates scored on 256 rows per tensor (exact bits)
+eval:
+  seq_len: 2048
+  max_tokens: null
+  kl_sequences: 16
+ngram_codec: {kind: row_affine, bits: 4}
+finetune: null
+rotation_groups: true
+verify_tensors: 16

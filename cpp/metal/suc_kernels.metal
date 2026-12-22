@@ -3181,3 +3181,1629 @@ template <typename TXX, typename TSC, int L, int V, int KV, int T, int NW, int I
         }
     }
 }
+
+// ====================================================================================================
+// suc.kernels.lrb_matmul._HEADER
+// ====================================================================================================
+
+// 4 / 2 consecutive sign words (16 / 8-byte aligned) from device or constant memory
+inline uint4 suc_ldw4(const device uint* p) { return *(const device uint4*)p; }
+inline uint4 suc_ldw4(const constant uint* p) { return *(const constant uint4*)p; }
+inline uint2 suc_ldw2(const device uint* p) { return *(const device uint2*)p; }
+inline uint2 suc_ldw2(const constant uint* p) { return *(const constant uint2*)p; }
+// x_i with its sign flipped iff bit e of the row word m is 0 (bit 1 = +1): one shift/and, one xor, no multiply
+template <uint E>
+inline float suc_sflip(float v, uint m) {
+    return as_type<float>(as_type<uint>(v) ^ (((~m) << (31u - E)) & 0x80000000u));
+}
+
+// ====================================================================================================
+// suc_lrb_vec: suc.kernels.lrb_matmul._VEC_SRC (lrb_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          int KS, int NWL, int BT, int R, int SG, int MODE, typename TO>
+[[kernel]] void suc_lrb_vec(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    device TO* y [[buffer(4)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;         // terms (paths) summed per row
+    // MODE 1: byte -> four half2 sign masks (bit 15 / 31 set where the stored bit is 0), in threadgroup memory
+    threadgroup uint4 lut[MODE == 1 ? 256 : 1];
+    if (MODE == 1) {
+        for (uint v = thread_index_in_threadgroup; v < 256; v += SG * 32) {
+            uint nv = ~v, q[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) q[j] = (((nv >> (2 * j)) & 1u) << 15) | (((nv >> (2 * j + 1)) & 1u) << 31);
+            lut[v] = uint4(q[0], q[1], q[2], q[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint lane = thread_index_in_simdgroup;
+    uint sgi = simdgroup_index_in_threadgroup;
+    uint ks = sgi % KS;                              // K slice of this simdgroup (KS simdgroups share R rows)
+    uint row0 = (threadgroup_position_in_grid.x * (SG / KS) + sgi / KS) * R;
+    threadgroup float red[KS > 1 ? SG * R * BT : 1];
+    if (row0 >= NROWS) return;                       // uniform over the KS simdgroups of a row group
+    float tot[R][BT];
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) tot[rr][b] = 0.0f;
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? row0 / RP : p0;
+        decltype(bits + 0) brow[R];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            uint row = row0 + rr;
+            if (STAGE == 1) {
+                uint k = min(row % RP, uint(RANK - 1));
+                brow[rr] = bits + (ulong(p) * RANK + k) * W;
+            } else {
+                brow[rr] = bits + (ulong(p) * OUT + min(row, uint(OUT - 1))) * W;
+            }
+        }
+        auto xp = x + (STAGE == 1 ? 0 : p * RP);
+        float acc[R][BT];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+        for (uint wb = (lane + 32 * ks) * NWL; wb < W; wb += 32 * KS * NWL) {
+            uint wv[R][NWL];
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) {
+                if (NWL == 4) { uint4 q4 = suc_ldw4(brow[rr] + wb); wv[rr][0] = q4.x; wv[rr][1 % NWL] = q4.y;
+                                wv[rr][2 % NWL] = q4.z; wv[rr][3 % NWL] = q4.w; }
+                else if (NWL == 2) { uint2 q2 = suc_ldw2(brow[rr] + wb); wv[rr][0] = q2.x; wv[rr][1 % NWL] = q2.y; }
+                else wv[rr][0] = brow[rr][wb];
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < NWL; ++j) {
+            uint w = wb + j;
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 4; ++c) {
+                uint i0 = w * 32 + c * 8;
+                float4 g0 = float4(1.0f), g1 = float4(1.0f);
+                if (STAGE == 1) { g0 = suc_ld4(sc + p * IN + i0); g1 = suc_ld4(sc + p * IN + i0 + 4); }
+                float xv[BT][8];
+                uint4 xu[BT];
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b) {
+                    float4 a0 = suc_ld4(xp + b * XW + i0) * g0, a1 = suc_ld4(xp + b * XW + i0 + 4) * g1;
+                    if (MODE == 0) {
+                        xv[b][0] = a0.x; xv[b][1] = a0.y; xv[b][2] = a0.z; xv[b][3] = a0.w;
+                        xv[b][4] = a1.x; xv[b][5] = a1.y; xv[b][6] = a1.z; xv[b][7] = a1.w;
+                    } else {
+                        xu[b] = uint4(as_type<uint2>(half4(a0)), as_type<uint2>(half4(a1)));
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (int rr = 0; rr < R; ++rr) {
+                    uint m = wv[rr][j] >> (c * 8);
+                    if (MODE == 0) {
+                        #pragma clang loop unroll(full)
+                        for (int b = 0; b < BT; ++b) {
+                            acc[rr][b] += suc_sflip<0>(xv[b][0], m) + suc_sflip<1>(xv[b][1], m)
+                                        + suc_sflip<2>(xv[b][2], m) + suc_sflip<3>(xv[b][3], m)
+                                        + suc_sflip<4>(xv[b][4], m) + suc_sflip<5>(xv[b][5], m)
+                                        + suc_sflip<6>(xv[b][6], m) + suc_sflip<7>(xv[b][7], m);
+                        }
+                    } else {
+                        uint4 mk = lut[m & 0xFFu];
+                        #pragma clang loop unroll(full)
+                        for (int b = 0; b < BT; ++b) {
+                            uint4 v = xu[b] ^ mk;
+                            half2 hs = (as_type<half2>(v.x) + as_type<half2>(v.y))
+                                     + (as_type<half2>(v.z) + as_type<half2>(v.w));
+                            acc[rr][b] += float(hs.x) + float(hs.y);
+                        }
+                    }
+                }
+            }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            float s = 1.0f;
+            if (STAGE == 2) s = float(sc[p * OUT + min(row0 + rr, uint(OUT - 1))]);
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b) tot[rr][b] += s * simd_sum(acc[rr][b]);
+        }
+    }
+    if (KS > 1) {
+        if (lane == 0)
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) red[(sgi * R + rr) * BT + b] = tot[rr][b];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks != 0) return;
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr)
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b)
+                #pragma clang loop unroll(full)
+                for (uint k2 = 1; k2 < KS; ++k2) tot[rr][b] += red[((sgi + k2) * R + rr) * BT + b];
+    }
+    if (lane != 0) return;
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) {
+        uint row = row0 + rr;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint p = row / RP, k = row % RP;
+            s = k < RANK ? float(post[p * RANK + k]) : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < BT; ++b) y[b * YW + row] = static_cast<TO>(tot[rr][b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_vec: suc.kernels.lrb_matmul._SWITCH_PROLOGUE + _VEC_SRC (lrb_gather_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          int KS, int NWL, int BT, int R, int SG, int MODE, typename TO>
+[[kernel]] void suc_lrb_switch_vec(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        bits += suc_e * ulong(STAGE == 1 ? NP * RANK * W : NP * OUT * W);
+        sc += suc_e * ulong(STAGE == 1 ? NP * IN : NP * OUT);
+        post += suc_e * ulong(STAGE == 1 ? NP * RANK : NP * OUT);
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;         // terms (paths) summed per row
+    // MODE 1: byte -> four half2 sign masks (bit 15 / 31 set where the stored bit is 0), in threadgroup memory
+    threadgroup uint4 lut[MODE == 1 ? 256 : 1];
+    if (MODE == 1) {
+        for (uint v = thread_index_in_threadgroup; v < 256; v += SG * 32) {
+            uint nv = ~v, q[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) q[j] = (((nv >> (2 * j)) & 1u) << 15) | (((nv >> (2 * j + 1)) & 1u) << 31);
+            lut[v] = uint4(q[0], q[1], q[2], q[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint lane = thread_index_in_simdgroup;
+    uint sgi = simdgroup_index_in_threadgroup;
+    uint ks = sgi % KS;                              // K slice of this simdgroup (KS simdgroups share R rows)
+    uint row0 = (threadgroup_position_in_grid.x * (SG / KS) + sgi / KS) * R;
+    threadgroup float red[KS > 1 ? SG * R * BT : 1];
+    if (row0 >= NROWS) return;                       // uniform over the KS simdgroups of a row group
+    float tot[R][BT];
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) tot[rr][b] = 0.0f;
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? row0 / RP : p0;
+        decltype(bits + 0) brow[R];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            uint row = row0 + rr;
+            if (STAGE == 1) {
+                uint k = min(row % RP, uint(RANK - 1));
+                brow[rr] = bits + (ulong(p) * RANK + k) * W;
+            } else {
+                brow[rr] = bits + (ulong(p) * OUT + min(row, uint(OUT - 1))) * W;
+            }
+        }
+        auto xp = x + (STAGE == 1 ? 0 : p * RP);
+        float acc[R][BT];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+        for (uint wb = (lane + 32 * ks) * NWL; wb < W; wb += 32 * KS * NWL) {
+            uint wv[R][NWL];
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) {
+                if (NWL == 4) { uint4 q4 = suc_ldw4(brow[rr] + wb); wv[rr][0] = q4.x; wv[rr][1 % NWL] = q4.y;
+                                wv[rr][2 % NWL] = q4.z; wv[rr][3 % NWL] = q4.w; }
+                else if (NWL == 2) { uint2 q2 = suc_ldw2(brow[rr] + wb); wv[rr][0] = q2.x; wv[rr][1 % NWL] = q2.y; }
+                else wv[rr][0] = brow[rr][wb];
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < NWL; ++j) {
+            uint w = wb + j;
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 4; ++c) {
+                uint i0 = w * 32 + c * 8;
+                float4 g0 = float4(1.0f), g1 = float4(1.0f);
+                if (STAGE == 1) { g0 = suc_ld4(sc + p * IN + i0); g1 = suc_ld4(sc + p * IN + i0 + 4); }
+                float xv[BT][8];
+                uint4 xu[BT];
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b) {
+                    float4 a0 = suc_ld4(xp + b * XW + i0) * g0, a1 = suc_ld4(xp + b * XW + i0 + 4) * g1;
+                    if (MODE == 0) {
+                        xv[b][0] = a0.x; xv[b][1] = a0.y; xv[b][2] = a0.z; xv[b][3] = a0.w;
+                        xv[b][4] = a1.x; xv[b][5] = a1.y; xv[b][6] = a1.z; xv[b][7] = a1.w;
+                    } else {
+                        xu[b] = uint4(as_type<uint2>(half4(a0)), as_type<uint2>(half4(a1)));
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (int rr = 0; rr < R; ++rr) {
+                    uint m = wv[rr][j] >> (c * 8);
+                    if (MODE == 0) {
+                        #pragma clang loop unroll(full)
+                        for (int b = 0; b < BT; ++b) {
+                            acc[rr][b] += suc_sflip<0>(xv[b][0], m) + suc_sflip<1>(xv[b][1], m)
+                                        + suc_sflip<2>(xv[b][2], m) + suc_sflip<3>(xv[b][3], m)
+                                        + suc_sflip<4>(xv[b][4], m) + suc_sflip<5>(xv[b][5], m)
+                                        + suc_sflip<6>(xv[b][6], m) + suc_sflip<7>(xv[b][7], m);
+                        }
+                    } else {
+                        uint4 mk = lut[m & 0xFFu];
+                        #pragma clang loop unroll(full)
+                        for (int b = 0; b < BT; ++b) {
+                            uint4 v = xu[b] ^ mk;
+                            half2 hs = (as_type<half2>(v.x) + as_type<half2>(v.y))
+                                     + (as_type<half2>(v.z) + as_type<half2>(v.w));
+                            acc[rr][b] += float(hs.x) + float(hs.y);
+                        }
+                    }
+                }
+            }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            float s = 1.0f;
+            if (STAGE == 2) s = float(sc[p * OUT + min(row0 + rr, uint(OUT - 1))]);
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b) tot[rr][b] += s * simd_sum(acc[rr][b]);
+        }
+    }
+    if (KS > 1) {
+        if (lane == 0)
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) red[(sgi * R + rr) * BT + b] = tot[rr][b];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks != 0) return;
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr)
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b)
+                #pragma clang loop unroll(full)
+                for (uint k2 = 1; k2 < KS; ++k2) tot[rr][b] += red[((sgi + k2) * R + rr) * BT + b];
+    }
+    if (lane != 0) return;
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) {
+        uint row = row0 + rr;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint p = row / RP, k = row % RP;
+            s = k < RANK ? float(post[p * RANK + k]) : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < BT; ++b) y[b * YW + row] = static_cast<TO>(tot[rr][b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_vec_tab: offset-table prologue (C++ only) + the same body
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          int KS, int NWL, int BT, int R, int SG, int MODE, typename TO>
+[[kernel]] void suc_lrb_switch_vec_tab(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    const device ulong* eoff [[buffer(6)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        if (eoff[3 * suc_e] == ~0ul) return;
+        bits += eoff[3 * suc_e];
+        sc += eoff[3 * suc_e + 1];
+        post += eoff[3 * suc_e + 2];
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;         // terms (paths) summed per row
+    // MODE 1: byte -> four half2 sign masks (bit 15 / 31 set where the stored bit is 0), in threadgroup memory
+    threadgroup uint4 lut[MODE == 1 ? 256 : 1];
+    if (MODE == 1) {
+        for (uint v = thread_index_in_threadgroup; v < 256; v += SG * 32) {
+            uint nv = ~v, q[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) q[j] = (((nv >> (2 * j)) & 1u) << 15) | (((nv >> (2 * j + 1)) & 1u) << 31);
+            lut[v] = uint4(q[0], q[1], q[2], q[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint lane = thread_index_in_simdgroup;
+    uint sgi = simdgroup_index_in_threadgroup;
+    uint ks = sgi % KS;                              // K slice of this simdgroup (KS simdgroups share R rows)
+    uint row0 = (threadgroup_position_in_grid.x * (SG / KS) + sgi / KS) * R;
+    threadgroup float red[KS > 1 ? SG * R * BT : 1];
+    if (row0 >= NROWS) return;                       // uniform over the KS simdgroups of a row group
+    float tot[R][BT];
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) tot[rr][b] = 0.0f;
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? row0 / RP : p0;
+        decltype(bits + 0) brow[R];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            uint row = row0 + rr;
+            if (STAGE == 1) {
+                uint k = min(row % RP, uint(RANK - 1));
+                brow[rr] = bits + (ulong(p) * RANK + k) * W;
+            } else {
+                brow[rr] = bits + (ulong(p) * OUT + min(row, uint(OUT - 1))) * W;
+            }
+        }
+        auto xp = x + (STAGE == 1 ? 0 : p * RP);
+        float acc[R][BT];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+        for (uint wb = (lane + 32 * ks) * NWL; wb < W; wb += 32 * KS * NWL) {
+            uint wv[R][NWL];
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) {
+                if (NWL == 4) { uint4 q4 = suc_ldw4(brow[rr] + wb); wv[rr][0] = q4.x; wv[rr][1 % NWL] = q4.y;
+                                wv[rr][2 % NWL] = q4.z; wv[rr][3 % NWL] = q4.w; }
+                else if (NWL == 2) { uint2 q2 = suc_ldw2(brow[rr] + wb); wv[rr][0] = q2.x; wv[rr][1 % NWL] = q2.y; }
+                else wv[rr][0] = brow[rr][wb];
+            }
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < NWL; ++j) {
+            uint w = wb + j;
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 4; ++c) {
+                uint i0 = w * 32 + c * 8;
+                float4 g0 = float4(1.0f), g1 = float4(1.0f);
+                if (STAGE == 1) { g0 = suc_ld4(sc + p * IN + i0); g1 = suc_ld4(sc + p * IN + i0 + 4); }
+                float xv[BT][8];
+                uint4 xu[BT];
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b) {
+                    float4 a0 = suc_ld4(xp + b * XW + i0) * g0, a1 = suc_ld4(xp + b * XW + i0 + 4) * g1;
+                    if (MODE == 0) {
+                        xv[b][0] = a0.x; xv[b][1] = a0.y; xv[b][2] = a0.z; xv[b][3] = a0.w;
+                        xv[b][4] = a1.x; xv[b][5] = a1.y; xv[b][6] = a1.z; xv[b][7] = a1.w;
+                    } else {
+                        xu[b] = uint4(as_type<uint2>(half4(a0)), as_type<uint2>(half4(a1)));
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (int rr = 0; rr < R; ++rr) {
+                    uint m = wv[rr][j] >> (c * 8);
+                    if (MODE == 0) {
+                        #pragma clang loop unroll(full)
+                        for (int b = 0; b < BT; ++b) {
+                            acc[rr][b] += suc_sflip<0>(xv[b][0], m) + suc_sflip<1>(xv[b][1], m)
+                                        + suc_sflip<2>(xv[b][2], m) + suc_sflip<3>(xv[b][3], m)
+                                        + suc_sflip<4>(xv[b][4], m) + suc_sflip<5>(xv[b][5], m)
+                                        + suc_sflip<6>(xv[b][6], m) + suc_sflip<7>(xv[b][7], m);
+                        }
+                    } else {
+                        uint4 mk = lut[m & 0xFFu];
+                        #pragma clang loop unroll(full)
+                        for (int b = 0; b < BT; ++b) {
+                            uint4 v = xu[b] ^ mk;
+                            half2 hs = (as_type<half2>(v.x) + as_type<half2>(v.y))
+                                     + (as_type<half2>(v.z) + as_type<half2>(v.w));
+                            acc[rr][b] += float(hs.x) + float(hs.y);
+                        }
+                    }
+                }
+            }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            float s = 1.0f;
+            if (STAGE == 2) s = float(sc[p * OUT + min(row0 + rr, uint(OUT - 1))]);
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b) tot[rr][b] += s * simd_sum(acc[rr][b]);
+        }
+    }
+    if (KS > 1) {
+        if (lane == 0)
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) red[(sgi * R + rr) * BT + b] = tot[rr][b];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks != 0) return;
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr)
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b)
+                #pragma clang loop unroll(full)
+                for (uint k2 = 1; k2 < KS; ++k2) tot[rr][b] += red[((sgi + k2) * R + rr) * BT + b];
+    }
+    if (lane != 0) return;
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) {
+        uint row = row0 + rr;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint p = row / RP, k = row % RP;
+            s = k < RANK ? float(post[p * RANK + k]) : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < BT; ++b) y[b * YW + row] = static_cast<TO>(tot[rr][b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_tg: suc.kernels.lrb_matmul._TG_SRC (lrb_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          int CH, int BT, int R, int SG, int MODE, typename TO>
+[[kernel]] void suc_lrb_tg(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    device TO* y [[buffer(4)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint NV = MODE == 0 ? 8 : 4;           // uint4 vectors per 32-element word
+    constexpr uint TPG = SG * 32;
+    threadgroup uint4 lut[MODE == 1 ? 256 : 1];
+    threadgroup uint4 xs[BT * NV * CH];
+    uint tid = thread_index_in_threadgroup;
+    if (MODE == 1) {
+        for (uint v = tid; v < 256; v += TPG) {
+            uint nv = ~v, q[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) q[j] = (((nv >> (2 * j)) & 1u) << 15) | (((nv >> (2 * j + 1)) & 1u) << 31);
+            lut[v] = uint4(q[0], q[1], q[2], q[3]);
+        }
+    }
+    uint lane = thread_index_in_simdgroup;
+    uint tgrow0 = threadgroup_position_in_grid.x * SG * R;
+    uint row0 = tgrow0 + simdgroup_index_in_threadgroup * R;
+    bool live = row0 < NROWS;
+    float tot[R][BT];
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) tot[rr][b] = 0.0f;
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? tgrow0 / RP : p0;
+        decltype(bits + 0) brow[R];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            uint row = min(row0 + rr, NROWS - 1);
+            if (STAGE == 1) brow[rr] = bits + (ulong(p) * RANK + min(row % RP, uint(RANK - 1))) * W;
+            else brow[rr] = bits + (ulong(p) * OUT + row) * W;
+        }
+        auto xp = x + (STAGE == 1 ? 0 : p * RP);
+        float acc[R][BT];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+        for (uint c0 = 0; c0 < W; c0 += CH) {
+            uint cw = min(uint(CH), uint(W - c0));
+            for (uint idx = tid; idx < BT * cw * 4; idx += TPG) {
+                uint b = idx / (cw * 4), rem = idx % (cw * 4), w = rem / 4, q = rem % 4;
+                uint i0 = (c0 + w) * 32 + q * 8;
+                float4 a0 = suc_ld4(xp + b * XW + i0), a1 = suc_ld4(xp + b * XW + i0 + 4);
+                if (STAGE == 1) { a0 *= suc_ld4(sc + p * IN + i0); a1 *= suc_ld4(sc + p * IN + i0 + 4); }
+                if (MODE == 0) {
+                    xs[(b * NV + 2 * q) * CH + w] = as_type<uint4>(a0);
+                    xs[(b * NV + 2 * q + 1) * CH + w] = as_type<uint4>(a1);
+                } else {
+                    xs[(b * NV + q) * CH + w] = uint4(as_type<uint2>(half4(a0)), as_type<uint2>(half4(a1)));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (live) {
+                for (uint w = lane; w < cw; w += 32) {
+                    uint wd[R];
+                    #pragma clang loop unroll(full)
+                    for (int rr = 0; rr < R; ++rr) wd[rr] = brow[rr][c0 + w];
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0; q < 4; ++q) {
+                        if (MODE == 0) {
+                            #pragma clang loop unroll(full)
+                            for (int b = 0; b < BT; ++b) {
+                                float4 v0 = as_type<float4>(xs[(b * NV + 2 * q) * CH + w]);
+                                float4 v1 = as_type<float4>(xs[(b * NV + 2 * q + 1) * CH + w]);
+                                #pragma clang loop unroll(full)
+                                for (int rr = 0; rr < R; ++rr) {
+                                    uint m = wd[rr] >> (q * 8);
+                                    acc[rr][b] += suc_sflip<0>(v0.x, m) + suc_sflip<1>(v0.y, m)
+                                                + suc_sflip<2>(v0.z, m) + suc_sflip<3>(v0.w, m)
+                                                + suc_sflip<4>(v1.x, m) + suc_sflip<5>(v1.y, m)
+                                                + suc_sflip<6>(v1.z, m) + suc_sflip<7>(v1.w, m);
+                                }
+                            }
+                        } else {
+                            uint4 mk[R];
+                            #pragma clang loop unroll(full)
+                            for (int rr = 0; rr < R; ++rr) mk[rr] = lut[(wd[rr] >> (q * 8)) & 0xFFu];
+                            #pragma clang loop unroll(full)
+                            for (int b = 0; b < BT; ++b) {
+                                uint4 xu = xs[(b * NV + q) * CH + w];
+                                #pragma clang loop unroll(full)
+                                for (int rr = 0; rr < R; ++rr) {
+                                    uint4 v = xu ^ mk[rr];
+                                    half2 hs = (as_type<half2>(v.x) + as_type<half2>(v.y))
+                                             + (as_type<half2>(v.z) + as_type<half2>(v.w));
+                                    acc[rr][b] += float(hs.x) + float(hs.y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            float s = 1.0f;
+            if (STAGE == 2) s = float(sc[p * OUT + min(row0 + rr, uint(OUT - 1))]);
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b) tot[rr][b] += s * simd_sum(acc[rr][b]);
+        }
+    }
+    if (!live || lane != 0) return;
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) {
+        uint row = row0 + rr;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint p = row / RP, k = row % RP;
+            s = k < RANK ? float(post[p * RANK + k]) : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < BT; ++b) y[b * YW + row] = static_cast<TO>(tot[rr][b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_tg: suc.kernels.lrb_matmul._SWITCH_PROLOGUE + _TG_SRC (lrb_gather_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          int CH, int BT, int R, int SG, int MODE, typename TO>
+[[kernel]] void suc_lrb_switch_tg(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        bits += suc_e * ulong(STAGE == 1 ? NP * RANK * W : NP * OUT * W);
+        sc += suc_e * ulong(STAGE == 1 ? NP * IN : NP * OUT);
+        post += suc_e * ulong(STAGE == 1 ? NP * RANK : NP * OUT);
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint NV = MODE == 0 ? 8 : 4;           // uint4 vectors per 32-element word
+    constexpr uint TPG = SG * 32;
+    threadgroup uint4 lut[MODE == 1 ? 256 : 1];
+    threadgroup uint4 xs[BT * NV * CH];
+    uint tid = thread_index_in_threadgroup;
+    if (MODE == 1) {
+        for (uint v = tid; v < 256; v += TPG) {
+            uint nv = ~v, q[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) q[j] = (((nv >> (2 * j)) & 1u) << 15) | (((nv >> (2 * j + 1)) & 1u) << 31);
+            lut[v] = uint4(q[0], q[1], q[2], q[3]);
+        }
+    }
+    uint lane = thread_index_in_simdgroup;
+    uint tgrow0 = threadgroup_position_in_grid.x * SG * R;
+    uint row0 = tgrow0 + simdgroup_index_in_threadgroup * R;
+    bool live = row0 < NROWS;
+    float tot[R][BT];
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) tot[rr][b] = 0.0f;
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? tgrow0 / RP : p0;
+        decltype(bits + 0) brow[R];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            uint row = min(row0 + rr, NROWS - 1);
+            if (STAGE == 1) brow[rr] = bits + (ulong(p) * RANK + min(row % RP, uint(RANK - 1))) * W;
+            else brow[rr] = bits + (ulong(p) * OUT + row) * W;
+        }
+        auto xp = x + (STAGE == 1 ? 0 : p * RP);
+        float acc[R][BT];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+        for (uint c0 = 0; c0 < W; c0 += CH) {
+            uint cw = min(uint(CH), uint(W - c0));
+            for (uint idx = tid; idx < BT * cw * 4; idx += TPG) {
+                uint b = idx / (cw * 4), rem = idx % (cw * 4), w = rem / 4, q = rem % 4;
+                uint i0 = (c0 + w) * 32 + q * 8;
+                float4 a0 = suc_ld4(xp + b * XW + i0), a1 = suc_ld4(xp + b * XW + i0 + 4);
+                if (STAGE == 1) { a0 *= suc_ld4(sc + p * IN + i0); a1 *= suc_ld4(sc + p * IN + i0 + 4); }
+                if (MODE == 0) {
+                    xs[(b * NV + 2 * q) * CH + w] = as_type<uint4>(a0);
+                    xs[(b * NV + 2 * q + 1) * CH + w] = as_type<uint4>(a1);
+                } else {
+                    xs[(b * NV + q) * CH + w] = uint4(as_type<uint2>(half4(a0)), as_type<uint2>(half4(a1)));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (live) {
+                for (uint w = lane; w < cw; w += 32) {
+                    uint wd[R];
+                    #pragma clang loop unroll(full)
+                    for (int rr = 0; rr < R; ++rr) wd[rr] = brow[rr][c0 + w];
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0; q < 4; ++q) {
+                        if (MODE == 0) {
+                            #pragma clang loop unroll(full)
+                            for (int b = 0; b < BT; ++b) {
+                                float4 v0 = as_type<float4>(xs[(b * NV + 2 * q) * CH + w]);
+                                float4 v1 = as_type<float4>(xs[(b * NV + 2 * q + 1) * CH + w]);
+                                #pragma clang loop unroll(full)
+                                for (int rr = 0; rr < R; ++rr) {
+                                    uint m = wd[rr] >> (q * 8);
+                                    acc[rr][b] += suc_sflip<0>(v0.x, m) + suc_sflip<1>(v0.y, m)
+                                                + suc_sflip<2>(v0.z, m) + suc_sflip<3>(v0.w, m)
+                                                + suc_sflip<4>(v1.x, m) + suc_sflip<5>(v1.y, m)
+                                                + suc_sflip<6>(v1.z, m) + suc_sflip<7>(v1.w, m);
+                                }
+                            }
+                        } else {
+                            uint4 mk[R];
+                            #pragma clang loop unroll(full)
+                            for (int rr = 0; rr < R; ++rr) mk[rr] = lut[(wd[rr] >> (q * 8)) & 0xFFu];
+                            #pragma clang loop unroll(full)
+                            for (int b = 0; b < BT; ++b) {
+                                uint4 xu = xs[(b * NV + q) * CH + w];
+                                #pragma clang loop unroll(full)
+                                for (int rr = 0; rr < R; ++rr) {
+                                    uint4 v = xu ^ mk[rr];
+                                    half2 hs = (as_type<half2>(v.x) + as_type<half2>(v.y))
+                                             + (as_type<half2>(v.z) + as_type<half2>(v.w));
+                                    acc[rr][b] += float(hs.x) + float(hs.y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            float s = 1.0f;
+            if (STAGE == 2) s = float(sc[p * OUT + min(row0 + rr, uint(OUT - 1))]);
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b) tot[rr][b] += s * simd_sum(acc[rr][b]);
+        }
+    }
+    if (!live || lane != 0) return;
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) {
+        uint row = row0 + rr;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint p = row / RP, k = row % RP;
+            s = k < RANK ? float(post[p * RANK + k]) : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < BT; ++b) y[b * YW + row] = static_cast<TO>(tot[rr][b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_tg_tab: offset-table prologue (C++ only) + the same body
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          int CH, int BT, int R, int SG, int MODE, typename TO>
+[[kernel]] void suc_lrb_switch_tg_tab(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    const device ulong* eoff [[buffer(6)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        if (eoff[3 * suc_e] == ~0ul) return;
+        bits += eoff[3 * suc_e];
+        sc += eoff[3 * suc_e + 1];
+        post += eoff[3 * suc_e + 2];
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint NV = MODE == 0 ? 8 : 4;           // uint4 vectors per 32-element word
+    constexpr uint TPG = SG * 32;
+    threadgroup uint4 lut[MODE == 1 ? 256 : 1];
+    threadgroup uint4 xs[BT * NV * CH];
+    uint tid = thread_index_in_threadgroup;
+    if (MODE == 1) {
+        for (uint v = tid; v < 256; v += TPG) {
+            uint nv = ~v, q[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) q[j] = (((nv >> (2 * j)) & 1u) << 15) | (((nv >> (2 * j + 1)) & 1u) << 31);
+            lut[v] = uint4(q[0], q[1], q[2], q[3]);
+        }
+    }
+    uint lane = thread_index_in_simdgroup;
+    uint tgrow0 = threadgroup_position_in_grid.x * SG * R;
+    uint row0 = tgrow0 + simdgroup_index_in_threadgroup * R;
+    bool live = row0 < NROWS;
+    float tot[R][BT];
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) tot[rr][b] = 0.0f;
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? tgrow0 / RP : p0;
+        decltype(bits + 0) brow[R];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            uint row = min(row0 + rr, NROWS - 1);
+            if (STAGE == 1) brow[rr] = bits + (ulong(p) * RANK + min(row % RP, uint(RANK - 1))) * W;
+            else brow[rr] = bits + (ulong(p) * OUT + row) * W;
+        }
+        auto xp = x + (STAGE == 1 ? 0 : p * RP);
+        float acc[R][BT];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+        for (uint c0 = 0; c0 < W; c0 += CH) {
+            uint cw = min(uint(CH), uint(W - c0));
+            for (uint idx = tid; idx < BT * cw * 4; idx += TPG) {
+                uint b = idx / (cw * 4), rem = idx % (cw * 4), w = rem / 4, q = rem % 4;
+                uint i0 = (c0 + w) * 32 + q * 8;
+                float4 a0 = suc_ld4(xp + b * XW + i0), a1 = suc_ld4(xp + b * XW + i0 + 4);
+                if (STAGE == 1) { a0 *= suc_ld4(sc + p * IN + i0); a1 *= suc_ld4(sc + p * IN + i0 + 4); }
+                if (MODE == 0) {
+                    xs[(b * NV + 2 * q) * CH + w] = as_type<uint4>(a0);
+                    xs[(b * NV + 2 * q + 1) * CH + w] = as_type<uint4>(a1);
+                } else {
+                    xs[(b * NV + q) * CH + w] = uint4(as_type<uint2>(half4(a0)), as_type<uint2>(half4(a1)));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (live) {
+                for (uint w = lane; w < cw; w += 32) {
+                    uint wd[R];
+                    #pragma clang loop unroll(full)
+                    for (int rr = 0; rr < R; ++rr) wd[rr] = brow[rr][c0 + w];
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0; q < 4; ++q) {
+                        if (MODE == 0) {
+                            #pragma clang loop unroll(full)
+                            for (int b = 0; b < BT; ++b) {
+                                float4 v0 = as_type<float4>(xs[(b * NV + 2 * q) * CH + w]);
+                                float4 v1 = as_type<float4>(xs[(b * NV + 2 * q + 1) * CH + w]);
+                                #pragma clang loop unroll(full)
+                                for (int rr = 0; rr < R; ++rr) {
+                                    uint m = wd[rr] >> (q * 8);
+                                    acc[rr][b] += suc_sflip<0>(v0.x, m) + suc_sflip<1>(v0.y, m)
+                                                + suc_sflip<2>(v0.z, m) + suc_sflip<3>(v0.w, m)
+                                                + suc_sflip<4>(v1.x, m) + suc_sflip<5>(v1.y, m)
+                                                + suc_sflip<6>(v1.z, m) + suc_sflip<7>(v1.w, m);
+                                }
+                            }
+                        } else {
+                            uint4 mk[R];
+                            #pragma clang loop unroll(full)
+                            for (int rr = 0; rr < R; ++rr) mk[rr] = lut[(wd[rr] >> (q * 8)) & 0xFFu];
+                            #pragma clang loop unroll(full)
+                            for (int b = 0; b < BT; ++b) {
+                                uint4 xu = xs[(b * NV + q) * CH + w];
+                                #pragma clang loop unroll(full)
+                                for (int rr = 0; rr < R; ++rr) {
+                                    uint4 v = xu ^ mk[rr];
+                                    half2 hs = (as_type<half2>(v.x) + as_type<half2>(v.y))
+                                             + (as_type<half2>(v.z) + as_type<half2>(v.w));
+                                    acc[rr][b] += float(hs.x) + float(hs.y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr) {
+            float s = 1.0f;
+            if (STAGE == 2) s = float(sc[p * OUT + min(row0 + rr, uint(OUT - 1))]);
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b) tot[rr][b] += s * simd_sum(acc[rr][b]);
+        }
+    }
+    if (!live || lane != 0) return;
+    #pragma clang loop unroll(full)
+    for (int rr = 0; rr < R; ++rr) {
+        uint row = row0 + rr;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint p = row / RP, k = row % RP;
+            s = k < RANK ? float(post[p * RANK + k]) : 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int b = 0; b < BT; ++b) y[b * YW + row] = static_cast<TO>(tot[rr][b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_mma: suc.kernels.lrb_matmul._MMA_SRC (lrb_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          typename TT, typename TO>
+[[kernel]] void suc_lrb_mma(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    device TO* y [[buffer(4)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint KW = STAGE == 1 ? IN : RP;         // K extent of one term
+    constexpr uint AS = 32 + 8;                       // padded tile strides (bank conflicts)
+    threadgroup TT As[32 * AS];
+    threadgroup TT Xs[32 * AS];
+    threadgroup float Ys[32 * (32 + 4)];
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint row0 = threadgroup_position_in_grid.x * 32;
+    uint b0 = threadgroup_position_in_grid.y * 32;
+    simdgroup_matrix<float, 8, 8> acc[4];
+    for (int nb = 0; nb < 4; ++nb) acc[nb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint ar = tid / 4, ap = tid % 4;                  // this thread unpacks row ar, bits 8ap .. 8ap+7
+    uint arow = min(row0 + ar, NROWS - 1);
+    uint xb = b0 + ar;                                // and stages batch row xb, columns 8ap .. 8ap+7
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? row0 / RP : p0;
+        decltype(bits + 0) brow;
+        float hs = 1.0f;
+        if (STAGE == 1) {
+            brow = bits + (ulong(p) * RANK + min(arow % RP, uint(RANK - 1))) * W;
+        } else {
+            brow = bits + (ulong(p) * OUT + arow) * W;
+            hs = float(sc[p * OUT + arow]);
+        }
+        auto xr = x + ulong(min(xb, uint(NB - 1))) * XW + (STAGE == 1 ? 0 : p * RP);
+        for (uint k0 = 0; k0 < KW; k0 += 32) {
+            uint m = brow[k0 / 32] >> (ap * 8);
+            for (uint e = 0; e < 8; ++e) {
+                float v = STAGE == 1 ? float(sc[p * IN + k0 + ap * 8 + e]) : hs;
+                As[ar * AS + ap * 8 + e] = TT(((m >> e) & 1u) ? v : -v);
+                Xs[ar * AS + ap * 8 + e] = xb < NB ? TT(xr[k0 + ap * 8 + e]) : TT(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 4; ++kk) {
+                simdgroup_matrix<TT, 8, 8> am;
+                simdgroup_load(am, As, AS, ulong2(kk * 8, sg * 8));
+                for (int nb = 0; nb < 4; ++nb) {
+                    simdgroup_matrix<TT, 8, 8> bm;
+                    simdgroup_load(bm, Xs, AS, ulong2(kk * 8, nb * 8), true);
+                    simdgroup_multiply_accumulate(acc[nb], am, bm, acc[nb]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (int nb = 0; nb < 4; ++nb) simdgroup_store(acc[nb], Ys, 36, ulong2(nb * 8, sg * 8));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 1024; idx += 128) {
+        uint b = idx / 32, rl = idx % 32, row = row0 + rl;
+        if (row >= NROWS || b0 + b >= NB) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint k = row % RP;
+            s = k < RANK ? float(post[(row / RP) * RANK + k]) : 0.0f;
+        }
+        y[ulong(b0 + b) * YW + row] = static_cast<TO>(Ys[rl * 36 + b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_mma: suc.kernels.lrb_matmul._SWITCH_PROLOGUE + _MMA_SRC (lrb_gather_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          typename TT, typename TO>
+[[kernel]] void suc_lrb_switch_mma(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        bits += suc_e * ulong(STAGE == 1 ? NP * RANK * W : NP * OUT * W);
+        sc += suc_e * ulong(STAGE == 1 ? NP * IN : NP * OUT);
+        post += suc_e * ulong(STAGE == 1 ? NP * RANK : NP * OUT);
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint KW = STAGE == 1 ? IN : RP;         // K extent of one term
+    constexpr uint AS = 32 + 8;                       // padded tile strides (bank conflicts)
+    threadgroup TT As[32 * AS];
+    threadgroup TT Xs[32 * AS];
+    threadgroup float Ys[32 * (32 + 4)];
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint row0 = threadgroup_position_in_grid.x * 32;
+    uint b0 = threadgroup_position_in_grid.y * 32;
+    simdgroup_matrix<float, 8, 8> acc[4];
+    for (int nb = 0; nb < 4; ++nb) acc[nb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint ar = tid / 4, ap = tid % 4;                  // this thread unpacks row ar, bits 8ap .. 8ap+7
+    uint arow = min(row0 + ar, NROWS - 1);
+    uint xb = b0 + ar;                                // and stages batch row xb, columns 8ap .. 8ap+7
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? row0 / RP : p0;
+        decltype(bits + 0) brow;
+        float hs = 1.0f;
+        if (STAGE == 1) {
+            brow = bits + (ulong(p) * RANK + min(arow % RP, uint(RANK - 1))) * W;
+        } else {
+            brow = bits + (ulong(p) * OUT + arow) * W;
+            hs = float(sc[p * OUT + arow]);
+        }
+        auto xr = x + ulong(min(xb, uint(NB - 1))) * XW + (STAGE == 1 ? 0 : p * RP);
+        for (uint k0 = 0; k0 < KW; k0 += 32) {
+            uint m = brow[k0 / 32] >> (ap * 8);
+            for (uint e = 0; e < 8; ++e) {
+                float v = STAGE == 1 ? float(sc[p * IN + k0 + ap * 8 + e]) : hs;
+                As[ar * AS + ap * 8 + e] = TT(((m >> e) & 1u) ? v : -v);
+                Xs[ar * AS + ap * 8 + e] = xb < NB ? TT(xr[k0 + ap * 8 + e]) : TT(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 4; ++kk) {
+                simdgroup_matrix<TT, 8, 8> am;
+                simdgroup_load(am, As, AS, ulong2(kk * 8, sg * 8));
+                for (int nb = 0; nb < 4; ++nb) {
+                    simdgroup_matrix<TT, 8, 8> bm;
+                    simdgroup_load(bm, Xs, AS, ulong2(kk * 8, nb * 8), true);
+                    simdgroup_multiply_accumulate(acc[nb], am, bm, acc[nb]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (int nb = 0; nb < 4; ++nb) simdgroup_store(acc[nb], Ys, 36, ulong2(nb * 8, sg * 8));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 1024; idx += 128) {
+        uint b = idx / 32, rl = idx % 32, row = row0 + rl;
+        if (row >= NROWS || b0 + b >= NB) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint k = row % RP;
+            s = k < RANK ? float(post[(row / RP) * RANK + k]) : 0.0f;
+        }
+        y[ulong(b0 + b) * YW + row] = static_cast<TO>(Ys[rl * 36 + b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_mma_tab: offset-table prologue (C++ only) + the same body
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          typename TT, typename TO>
+[[kernel]] void suc_lrb_switch_mma_tab(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    const device ulong* eoff [[buffer(6)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        if (eoff[3 * suc_e] == ~0ul) return;
+        bits += eoff[3 * suc_e];
+        sc += eoff[3 * suc_e + 1];
+        post += eoff[3 * suc_e + 2];
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint KW = STAGE == 1 ? IN : RP;         // K extent of one term
+    constexpr uint AS = 32 + 8;                       // padded tile strides (bank conflicts)
+    threadgroup TT As[32 * AS];
+    threadgroup TT Xs[32 * AS];
+    threadgroup float Ys[32 * (32 + 4)];
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint row0 = threadgroup_position_in_grid.x * 32;
+    uint b0 = threadgroup_position_in_grid.y * 32;
+    simdgroup_matrix<float, 8, 8> acc[4];
+    for (int nb = 0; nb < 4; ++nb) acc[nb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint ar = tid / 4, ap = tid % 4;                  // this thread unpacks row ar, bits 8ap .. 8ap+7
+    uint arow = min(row0 + ar, NROWS - 1);
+    uint xb = b0 + ar;                                // and stages batch row xb, columns 8ap .. 8ap+7
+    for (uint p0 = 0; p0 < NT; ++p0) {
+        uint p = STAGE == 1 ? row0 / RP : p0;
+        decltype(bits + 0) brow;
+        float hs = 1.0f;
+        if (STAGE == 1) {
+            brow = bits + (ulong(p) * RANK + min(arow % RP, uint(RANK - 1))) * W;
+        } else {
+            brow = bits + (ulong(p) * OUT + arow) * W;
+            hs = float(sc[p * OUT + arow]);
+        }
+        auto xr = x + ulong(min(xb, uint(NB - 1))) * XW + (STAGE == 1 ? 0 : p * RP);
+        for (uint k0 = 0; k0 < KW; k0 += 32) {
+            uint m = brow[k0 / 32] >> (ap * 8);
+            for (uint e = 0; e < 8; ++e) {
+                float v = STAGE == 1 ? float(sc[p * IN + k0 + ap * 8 + e]) : hs;
+                As[ar * AS + ap * 8 + e] = TT(((m >> e) & 1u) ? v : -v);
+                Xs[ar * AS + ap * 8 + e] = xb < NB ? TT(xr[k0 + ap * 8 + e]) : TT(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 4; ++kk) {
+                simdgroup_matrix<TT, 8, 8> am;
+                simdgroup_load(am, As, AS, ulong2(kk * 8, sg * 8));
+                for (int nb = 0; nb < 4; ++nb) {
+                    simdgroup_matrix<TT, 8, 8> bm;
+                    simdgroup_load(bm, Xs, AS, ulong2(kk * 8, nb * 8), true);
+                    simdgroup_multiply_accumulate(acc[nb], am, bm, acc[nb]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (int nb = 0; nb < 4; ++nb) simdgroup_store(acc[nb], Ys, 36, ulong2(nb * 8, sg * 8));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 1024; idx += 128) {
+        uint b = idx / 32, rl = idx % 32, row = row0 + rl;
+        if (row >= NROWS || b0 + b >= NB) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint k = row % RP;
+            s = k < RANK ? float(post[(row / RP) * RANK + k]) : 0.0f;
+        }
+        y[ulong(b0 + b) * YW + row] = static_cast<TO>(Ys[rl * 36 + b] * s);
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_mma2: suc.kernels.lrb_matmul._MMA2_SRC (lrb_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          typename TO>
+[[kernel]] void suc_lrb_mma2(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    device TO* y [[buffer(4)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint KW = STAGE == 1 ? IN : RP;
+    constexpr uint KS = KW / 32;                     // K steps per term
+    constexpr uint NS = NT * KS;
+    constexpr uint ST = 32 + 8;                      // padded tile stride (halves)
+    threadgroup half As[2][64 * ST];
+    threadgroup half Bs[2][64 * ST];
+    uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    uint row0 = threadgroup_position_in_grid.x * 64, b0 = threadgroup_position_in_grid.y * 64;
+    uint ar = tid / 2, hp = tid % 2;                  // this thread loads row / batch row ar, elements 16hp .. +15
+    uint arow = min(row0 + ar, NROWS - 1);
+    uint ap = STAGE == 1 ? arow / RP : 0;             // stage 1: path of the row
+    uint xb = min(b0 + ar, uint(NB - 1));
+    bool xlive = b0 + ar < NB;
+    uint wreg;
+    half sreg[16];
+    half xreg[16];
+    auto load_regs = [&](uint st) {
+        uint p = STAGE == 1 ? ap : st / KS, k0 = (st % KS) * 32;
+        decltype(bits + 0) brow = STAGE == 1 ? bits + (ulong(ap) * RANK + min(arow % RP, uint(RANK - 1))) * W
+                                            : bits + (ulong(p) * OUT + arow) * W;
+        wreg = brow[k0 / 32] >> (16 * hp);
+        if (STAGE == 1) {
+            for (uint e = 0; e < 16; e += 4) {
+                float4 g4 = suc_ld4(sc + ap * IN + k0 + 16 * hp + e);
+                sreg[e] = half(g4.x); sreg[e + 1] = half(g4.y); sreg[e + 2] = half(g4.z); sreg[e + 3] = half(g4.w);
+            }
+        } else {
+            half hv = half(sc[p * OUT + arow]);
+            for (uint e = 0; e < 16; ++e) sreg[e] = hv;
+        }
+        auto xr = x + ulong(xb) * XW + (STAGE == 1 ? 0 : p * RP) + k0 + 16 * hp;
+        for (uint e = 0; e < 16; e += 4) {
+            float4 v = xlive ? suc_ld4(xr + e) : float4(0.0f);
+            xreg[e] = half(v.x); xreg[e + 1] = half(v.y); xreg[e + 2] = half(v.z); xreg[e + 3] = half(v.w);
+        }
+    };
+    auto store_regs = [&](uint buf) {
+        for (uint e = 0; e < 16; ++e) {
+            As[buf][ar * ST + 16 * hp + e] = ((wreg >> e) & 1u) ? sreg[e] : -sreg[e];
+            Bs[buf][ar * ST + 16 * hp + e] = xreg[e];
+        }
+    };
+    simdgroup_matrix<float, 8, 8> acc[4][4];
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint sm = (sg / 2) * 32, sn = (sg % 2) * 32;
+    load_regs(0);
+    store_regs(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 0; st < NS; ++st) {
+        uint cur = st & 1;
+        if (st + 1 < NS) load_regs(st + 1);
+        for (uint kk = 0; kk < 4; ++kk) {
+            simdgroup_matrix<half, 8, 8> am[4], bm[4];
+            for (int i = 0; i < 4; ++i) simdgroup_load(am[i], As[cur], ST, ulong2(kk * 8, sm + 8 * i));
+            for (int j = 0; j < 4; ++j) simdgroup_load(bm[j], Bs[cur], ST, ulong2(kk * 8, sn + 8 * j), true);
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
+        }
+        if (st + 1 < NS) store_regs(cur ^ 1u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint qid = lane / 4;
+    uint fm = (qid & 4) + (lane / 2) % 4;
+    uint fn = (qid & 2) * 2 + (lane % 2) * 2;
+    for (int i = 0; i < 4; ++i) {
+        uint row = row0 + sm + 8 * i + fm;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint k = row % RP;
+            s = k < RANK ? float(post[(row / RP) * RANK + k]) : 0.0f;
+        }
+        for (int j = 0; j < 4; ++j) {
+            uint b = b0 + sn + 8 * j + fn;
+            float2 d = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+            if (b < NB) y[ulong(b) * YW + row] = static_cast<TO>(d.x * s);
+            if (b + 1 < NB) y[ulong(b + 1) * YW + row] = static_cast<TO>(d.y * s);
+        }
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_mma2: suc.kernels.lrb_matmul._SWITCH_PROLOGUE + _MMA2_SRC (lrb_gather_matmul_metal)
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          typename TO>
+[[kernel]] void suc_lrb_switch_mma2(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        bits += suc_e * ulong(STAGE == 1 ? NP * RANK * W : NP * OUT * W);
+        sc += suc_e * ulong(STAGE == 1 ? NP * IN : NP * OUT);
+        post += suc_e * ulong(STAGE == 1 ? NP * RANK : NP * OUT);
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint KW = STAGE == 1 ? IN : RP;
+    constexpr uint KS = KW / 32;                     // K steps per term
+    constexpr uint NS = NT * KS;
+    constexpr uint ST = 32 + 8;                      // padded tile stride (halves)
+    threadgroup half As[2][64 * ST];
+    threadgroup half Bs[2][64 * ST];
+    uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    uint row0 = threadgroup_position_in_grid.x * 64, b0 = threadgroup_position_in_grid.y * 64;
+    uint ar = tid / 2, hp = tid % 2;                  // this thread loads row / batch row ar, elements 16hp .. +15
+    uint arow = min(row0 + ar, NROWS - 1);
+    uint ap = STAGE == 1 ? arow / RP : 0;             // stage 1: path of the row
+    uint xb = min(b0 + ar, uint(NB - 1));
+    bool xlive = b0 + ar < NB;
+    uint wreg;
+    half sreg[16];
+    half xreg[16];
+    auto load_regs = [&](uint st) {
+        uint p = STAGE == 1 ? ap : st / KS, k0 = (st % KS) * 32;
+        decltype(bits + 0) brow = STAGE == 1 ? bits + (ulong(ap) * RANK + min(arow % RP, uint(RANK - 1))) * W
+                                            : bits + (ulong(p) * OUT + arow) * W;
+        wreg = brow[k0 / 32] >> (16 * hp);
+        if (STAGE == 1) {
+            for (uint e = 0; e < 16; e += 4) {
+                float4 g4 = suc_ld4(sc + ap * IN + k0 + 16 * hp + e);
+                sreg[e] = half(g4.x); sreg[e + 1] = half(g4.y); sreg[e + 2] = half(g4.z); sreg[e + 3] = half(g4.w);
+            }
+        } else {
+            half hv = half(sc[p * OUT + arow]);
+            for (uint e = 0; e < 16; ++e) sreg[e] = hv;
+        }
+        auto xr = x + ulong(xb) * XW + (STAGE == 1 ? 0 : p * RP) + k0 + 16 * hp;
+        for (uint e = 0; e < 16; e += 4) {
+            float4 v = xlive ? suc_ld4(xr + e) : float4(0.0f);
+            xreg[e] = half(v.x); xreg[e + 1] = half(v.y); xreg[e + 2] = half(v.z); xreg[e + 3] = half(v.w);
+        }
+    };
+    auto store_regs = [&](uint buf) {
+        for (uint e = 0; e < 16; ++e) {
+            As[buf][ar * ST + 16 * hp + e] = ((wreg >> e) & 1u) ? sreg[e] : -sreg[e];
+            Bs[buf][ar * ST + 16 * hp + e] = xreg[e];
+        }
+    };
+    simdgroup_matrix<float, 8, 8> acc[4][4];
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint sm = (sg / 2) * 32, sn = (sg % 2) * 32;
+    load_regs(0);
+    store_regs(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 0; st < NS; ++st) {
+        uint cur = st & 1;
+        if (st + 1 < NS) load_regs(st + 1);
+        for (uint kk = 0; kk < 4; ++kk) {
+            simdgroup_matrix<half, 8, 8> am[4], bm[4];
+            for (int i = 0; i < 4; ++i) simdgroup_load(am[i], As[cur], ST, ulong2(kk * 8, sm + 8 * i));
+            for (int j = 0; j < 4; ++j) simdgroup_load(bm[j], Bs[cur], ST, ulong2(kk * 8, sn + 8 * j), true);
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
+        }
+        if (st + 1 < NS) store_regs(cur ^ 1u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint qid = lane / 4;
+    uint fm = (qid & 4) + (lane / 2) % 4;
+    uint fn = (qid & 2) * 2 + (lane % 2) * 2;
+    for (int i = 0; i < 4; ++i) {
+        uint row = row0 + sm + 8 * i + fm;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint k = row % RP;
+            s = k < RANK ? float(post[(row / RP) * RANK + k]) : 0.0f;
+        }
+        for (int j = 0; j < 4; ++j) {
+            uint b = b0 + sn + 8 * j + fn;
+            float2 d = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+            if (b < NB) y[ulong(b) * YW + row] = static_cast<TO>(d.x * s);
+            if (b + 1 < NB) y[ulong(b + 1) * YW + row] = static_cast<TO>(d.y * s);
+        }
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_switch_mma2_tab: offset-table prologue (C++ only) + the same body
+// ====================================================================================================
+template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,
+          typename TO>
+[[kernel]] void suc_lrb_switch_mma2_tab(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+    const device uint32_t* eidx [[buffer(4)]],
+    device TO* y [[buffer(5)]],
+    const device ulong* eoff [[buffer(6)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        if (eoff[3 * suc_e] == ~0ul) return;
+        bits += eoff[3 * suc_e];
+        sc += eoff[3 * suc_e + 1];
+        post += eoff[3 * suc_e + 2];
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+
+    constexpr uint NROWS = STAGE == 1 ? NP * RP : OUT;
+    constexpr uint NT = STAGE == 1 ? 1 : NP;
+    constexpr uint KW = STAGE == 1 ? IN : RP;
+    constexpr uint KS = KW / 32;                     // K steps per term
+    constexpr uint NS = NT * KS;
+    constexpr uint ST = 32 + 8;                      // padded tile stride (halves)
+    threadgroup half As[2][64 * ST];
+    threadgroup half Bs[2][64 * ST];
+    uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    uint row0 = threadgroup_position_in_grid.x * 64, b0 = threadgroup_position_in_grid.y * 64;
+    uint ar = tid / 2, hp = tid % 2;                  // this thread loads row / batch row ar, elements 16hp .. +15
+    uint arow = min(row0 + ar, NROWS - 1);
+    uint ap = STAGE == 1 ? arow / RP : 0;             // stage 1: path of the row
+    uint xb = min(b0 + ar, uint(NB - 1));
+    bool xlive = b0 + ar < NB;
+    uint wreg;
+    half sreg[16];
+    half xreg[16];
+    auto load_regs = [&](uint st) {
+        uint p = STAGE == 1 ? ap : st / KS, k0 = (st % KS) * 32;
+        decltype(bits + 0) brow = STAGE == 1 ? bits + (ulong(ap) * RANK + min(arow % RP, uint(RANK - 1))) * W
+                                            : bits + (ulong(p) * OUT + arow) * W;
+        wreg = brow[k0 / 32] >> (16 * hp);
+        if (STAGE == 1) {
+            for (uint e = 0; e < 16; e += 4) {
+                float4 g4 = suc_ld4(sc + ap * IN + k0 + 16 * hp + e);
+                sreg[e] = half(g4.x); sreg[e + 1] = half(g4.y); sreg[e + 2] = half(g4.z); sreg[e + 3] = half(g4.w);
+            }
+        } else {
+            half hv = half(sc[p * OUT + arow]);
+            for (uint e = 0; e < 16; ++e) sreg[e] = hv;
+        }
+        auto xr = x + ulong(xb) * XW + (STAGE == 1 ? 0 : p * RP) + k0 + 16 * hp;
+        for (uint e = 0; e < 16; e += 4) {
+            float4 v = xlive ? suc_ld4(xr + e) : float4(0.0f);
+            xreg[e] = half(v.x); xreg[e + 1] = half(v.y); xreg[e + 2] = half(v.z); xreg[e + 3] = half(v.w);
+        }
+    };
+    auto store_regs = [&](uint buf) {
+        for (uint e = 0; e < 16; ++e) {
+            As[buf][ar * ST + 16 * hp + e] = ((wreg >> e) & 1u) ? sreg[e] : -sreg[e];
+            Bs[buf][ar * ST + 16 * hp + e] = xreg[e];
+        }
+    };
+    simdgroup_matrix<float, 8, 8> acc[4][4];
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint sm = (sg / 2) * 32, sn = (sg % 2) * 32;
+    load_regs(0);
+    store_regs(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = 0; st < NS; ++st) {
+        uint cur = st & 1;
+        if (st + 1 < NS) load_regs(st + 1);
+        for (uint kk = 0; kk < 4; ++kk) {
+            simdgroup_matrix<half, 8, 8> am[4], bm[4];
+            for (int i = 0; i < 4; ++i) simdgroup_load(am[i], As[cur], ST, ulong2(kk * 8, sm + 8 * i));
+            for (int j = 0; j < 4; ++j) simdgroup_load(bm[j], Bs[cur], ST, ulong2(kk * 8, sn + 8 * j), true);
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
+        }
+        if (st + 1 < NS) store_regs(cur ^ 1u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint qid = lane / 4;
+    uint fm = (qid & 4) + (lane / 2) % 4;
+    uint fn = (qid & 2) * 2 + (lane % 2) * 2;
+    for (int i = 0; i < 4; ++i) {
+        uint row = row0 + sm + 8 * i + fm;
+        if (row >= NROWS) continue;
+        float s = 1.0f;
+        if (STAGE == 1) {
+            uint k = row % RP;
+            s = k < RANK ? float(post[(row / RP) * RANK + k]) : 0.0f;
+        }
+        for (int j = 0; j < 4; ++j) {
+            uint b = b0 + sn + 8 * j + fn;
+            float2 d = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+            if (b < NB) y[ulong(b) * YW + row] = static_cast<TO>(d.x * s);
+            if (b + 1 < NB) y[ulong(b + 1) * YW + row] = static_cast<TO>(d.y * s);
+        }
+    }
+}
+
+// ====================================================================================================
+// suc_lrb_rec: suc.kernels.lrb_matmul._REC_ROWS + _REC_SRC (lrb_rec_metal)
+// ====================================================================================================
+
+#define SUC_LRB_REC_ROWS(NWORDS, BUF, BSTR, OFF)                                                              \
+    for (uint w = lane; w < (NWORDS); w += 32) {                                                              \
+        uint wd[R];                                                                                           \
+        _Pragma("clang loop unroll(full)")                                                                    \
+        for (int rr = 0; rr < R; ++rr) wd[rr] = brow[rr][w];                                                  \
+        _Pragma("clang loop unroll(full)")                                                                    \
+        for (uint q = 0; q < 4; ++q) {                                                                        \
+            uint4 mk[R];                                                                                      \
+            _Pragma("clang loop unroll(full)")                                                                \
+            for (int rr = 0; rr < R; ++rr) mk[rr] = lut[(wd[rr] >> (q * 8)) & 0xFFu];                         \
+            _Pragma("clang loop unroll(full)")                                                                \
+            for (int b = 0; b < BT; ++b) {                                                                    \
+                uint4 xu = *(threadgroup const uint4*)((BUF) + b * (BSTR) + (OFF) + w * 32 + q * 8);           \
+                _Pragma("clang loop unroll(full)")                                                            \
+                for (int rr = 0; rr < R; ++rr) {                                                              \
+                    uint4 v = xu ^ mk[rr];                                                                    \
+                    half2 hs = (as_type<half2>(v.x) + as_type<half2>(v.y))                                    \
+                             + (as_type<half2>(v.z) + as_type<half2>(v.w));                                   \
+                    acc[rr][b] += float(hs.x) + float(hs.y);                                                  \
+                }                                                                                             \
+            }                                                                                                 \
+        }                                                                                                     \
+    }
+
+template <typename TX, int NP, int RANK, int RP, int IN, int OUT, int WIN, int WR, int BT, int R, int SG, int NTG,
+          typename TO>
+[[kernel]] void suc_lrb_rec(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* vt [[buffer(1)]],
+    const device half* g [[buffer(2)]],
+    const device half* l [[buffer(3)]],
+    const device uint32_t* u [[buffer(4)]],
+    const device half* h [[buffer(5)]],
+    device TO* y [[buffer(6)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint3 threads_per_threadgroup [[threads_per_threadgroup]],
+    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+
+    constexpr uint TPG = SG * 32;
+    constexpr uint TW = NP * RP;
+    constexpr uint ORT = (OUT + NTG - 1) / NTG;        // output rows per threadgroup
+    threadgroup uint4 lut[256];
+    threadgroup half xs[BT * IN];
+    threadgroup half ts[BT * TW];
+    uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sgi = simdgroup_index_in_threadgroup;
+    for (uint v = tid; v < 256; v += TPG) {
+        uint nv = ~v, q[4];
+        for (uint j = 0; j < 4; ++j) q[j] = (((nv >> (2 * j)) & 1u) << 15) | (((nv >> (2 * j + 1)) & 1u) << 31);
+        lut[v] = uint4(q[0], q[1], q[2], q[3]);
+    }
+    for (uint p = 0; p < NP; ++p) {
+        for (uint i = tid * 4; i < BT * IN; i += TPG * 4) {
+            uint b = i / IN, c = i % IN;
+            float4 a = suc_ld4(x + b * IN + c) * suc_ld4(g + p * IN + c);
+            *(threadgroup half4*)(xs + i) = half4(a);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k0 = sgi * R; k0 < RP; k0 += SG * R) {
+            float acc[R][BT];
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr)
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+            if (k0 < RANK) {
+                decltype(vt + 0) brow[R];
+                #pragma clang loop unroll(full)
+                for (int rr = 0; rr < R; ++rr) brow[rr] = vt + (ulong(p) * RANK + min(k0 + rr, uint(RANK - 1))) * WIN;
+                SUC_LRB_REC_ROWS(WIN, xs, IN, 0)
+            }
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) {
+                uint k = k0 + rr;
+                float s = k < RANK ? float(l[p * RANK + k]) : 0.0f;
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b) {
+                    float v = s * simd_sum(acc[rr][b]);
+                    if (lane == 0) ts[b * TW + p * RP + k] = half(v);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint obeg = threadgroup_position_in_grid.x * ORT, oend = min(obeg + ORT, uint(OUT));
+    for (uint o0 = obeg + sgi * R; o0 < oend; o0 += SG * R) {
+        float tot[R][BT];
+        #pragma clang loop unroll(full)
+        for (int rr = 0; rr < R; ++rr)
+            #pragma clang loop unroll(full)
+            for (int b = 0; b < BT; ++b) tot[rr][b] = 0.0f;
+        for (uint p = 0; p < NP; ++p) {
+            float acc[R][BT];
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr)
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b) acc[rr][b] = 0.0f;
+            decltype(u + 0) brow[R];
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr) brow[rr] = u + (ulong(p) * OUT + min(o0 + rr, uint(OUT - 1))) * WR;
+            SUC_LRB_REC_ROWS(WR, ts, TW, p * RP)
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr)
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b)
+                    tot[rr][b] += float(h[p * OUT + min(o0 + rr, uint(OUT - 1))]) * simd_sum(acc[rr][b]);
+        }
+        if (lane == 0) {
+            #pragma clang loop unroll(full)
+            for (int rr = 0; rr < R; ++rr)
+                #pragma clang loop unroll(full)
+                for (int b = 0; b < BT; ++b)
+                    if (o0 + rr < oend) y[b * OUT + o0 + rr] = static_cast<TO>(tot[rr][b]);
+        }
+    }
+}

@@ -1,0 +1,29 @@
+# Scales-only KD of the published DeepSeek-V4-Flash tcq (96.82 GB, C++ KL 0.235, top-1 0.826), owner-approved via root 2026-12-18: no recompression; the trellis codes,
+# residuals and every non-tcq tensor (VQ / additive / affine / native MXFP4, embedding / LM head) stay as in the file,
+# only the fp16 row scales of the tcq tensors are retrained, then exported into the same layout
+# (scripts/qat_tcq_scales_to_suc1.py; size and format unchanged). Block-streamed (qat.init_suc1, D8): the student
+# does not fit resident for the targets e2e. Teacher = the checkpoint (FP8 / MXFP4 dequantized to BF16, as the
+# published reference), copied from the NAS snapshot to a local temp dir for the run. Data: QAT corpus v2 with this model's tokenizer (2k rows; the
+# held-out per-domain eval set and the published KL rows are disjoint). Loss: block-output relative MSE. Precomputed tcq weights (W = diag(s) U + R), no gradient checkpointing (probes
+# tcqs_ds4_probe_b0 / _b38, 2026-12-20).
+name: tcqs_ds4_scales
+seed: 12345
+output_dir: experiments/results
+model:
+  id: deepseek-ai/DeepSeek-V4-Flash-0731
+  revision: 7872f01b1d1fe23eabc4c98b48bffcef5a386062
+  local_path: /Users/username/Models/tmp-teacher/DeepSeek-V4-Flash-0731   # local copy of NAS snapshot 7872f01b, deleted after the run
+  role: target
+qat:
+  codec: {kind: tcq, k: 2, code: 3inst, V: 2, L: 12, rotate_out: false}     # unused with init_suc1
+  init_suc1: /Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1
+  corpus_dir: experiments/artifacts/qat_corpus/tcqs_qat_corpus_v2_ds4/len2048
+  corpus_rows: 260
+  work_dir: experiments/artifacts/qat_work
+  stages: [block]
+  engine: {group_size: 1, epochs: 1, micro_batch: 4, grad_accum: 1, lr: 1.0e-3, grad_checkpoint: false, eval_rows: 4,
+           log_every: 8, ckpt_minutes: 20, warmup_frac: 0.05}
+  eval_fp: false
+  eval_untrained: false
+  eval_after_block: false
+  keep_work: false

@@ -10,6 +10,18 @@ import Foundation
   let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
   defer{try? FileManager.default.removeItem(at:root)}
+  let modelFolder=root.appendingPathComponent("model");try FileManager.default.createDirectory(at:modelFolder,withIntermediateDirectories:true)
+  let model=modelFolder.appendingPathComponent("My_Model.suc1");try Data().write(to:model)
+  func put(_ name:String) throws {try Data("{}".utf8).write(to:modelFolder.appendingPathComponent(name))}
+  func sibling()->String? {TokenizerLocator.sibling(of:model)?.lastPathComponent}
+  try put("tokenizer_config.json");precondition(sibling()==nil)
+  try put("Base-Name-tokenizer.json");precondition(sibling()=="Base-Name-tokenizer.json")
+  let picker=StudioStore(storageURL:root.appendingPathComponent("picker.json"));picker.selectFile(model,model:true)
+  precondition(picker.archive.settings.tokenizerPath.hasSuffix("/Base-Name-tokenizer.json"))
+  try put("Second-tokenizer.json");precondition(sibling()==nil)
+  picker.selectFile(model,model:true);precondition(picker.archive.settings.tokenizerPath.isEmpty)
+  try put("my_model-tokenizer.json");precondition(sibling()=="my_model-tokenizer.json")
+  try put("tokenizer.json");precondition(sibling()=="tokenizer.json")
   let url=root.appendingPathComponent("sessions.json")
   let first=StudioStore(storageURL:url)
   precondition(first.archive.settings.effectiveLanguage=="en")

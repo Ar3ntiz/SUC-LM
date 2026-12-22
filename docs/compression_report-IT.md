@@ -4,7 +4,7 @@ Versione inglese: [compression_report.md](compression_report.md). Le tabelle gen
 
 Ogni modello compresso del progetto a confronto con il proprio **modello originale a piena precisione** e con altri runtime:
 dimensione, memoria, velocità (TTFT, prefill, decode) e qualità. Ogni numero proviene da un JSON di risultato in
-`experiments/results/` (citato come `R:<file>`). "—" = non misurato. Stato: 19 ottobre 2026.
+`experiments/results/` (citato come `R:<file>`). "—" = non misurato. Stato: 22 dicembre 2026.
 
 **Convenzioni.** *Dimensione originale* = byte equivalenti BF16 di ogni tensore del checkpoint (il modello rispetto a cui si misurano PPL e KL;
 per DeepSeek / GLM, pubblicati in FP8 / MXFP4, la dequantizzazione esatta). *bpp* = bit del file / tutti i parametri,
@@ -27,14 +27,17 @@ test di WikiText-2.
 | Qwen3-8B | denso | 8.2 B | 16.38 | 4.32 | 4.22 | 3.8× | 4.63 | 0.050 | 0.902 | 9.72 → 9.99 |
 | Qwen3.8-27B (side8) | denso | 26.9 B | 53.79 | 16.36 | 4.87 | 3.3× | 16.75 | 0.023 | 0.949 | 7.05 → 7.15 |
 | Qwen3-30B-A3B | MoE | 30.5 B | 61.06 | 15.93 | 4.17 | 3.8× | 17.11 | 0.065 | 0.894 | 8.70 → 9.14 |
+| Qwen4-35B-A3B (side8) | MoE | 55.5 B | 111.04 | 31.49 | 4.54 | 3.5× | 22.22 ¹ | 0.061 | 0.910 | 7.54 → 7.59 |
+| Qwen4-35B-A3B (tcq22_e8) | MoE | 55.5 B | 111.04 | 22.24 | 3.20 | 5.0× | 12.72 ¹ | 0.212 | 0.832 | 7.64 → 7.77 ⁷ |
 | Qwen3.8-Flash-Next (side8) | MoE | 176.9 B | 353.89 | 96.32 | 4.35 | 3.7× | 73.82 ¹ | 0.060 | 0.915 | 4.70 → 4.70 |
 | DeepSeek-V4-Flash (tcq) | MoE | 284.3 B | 568.75 ² | 96.82 | 2.72 | 5.9× | 102.57 | 0.235 | 0.826 | 4.78 → 5.59 |
 | GLM-5.3-Flash (tcq) | MoE | 313.3 B | 626.65 ² | 99.00 | 2.53 | 6.3× | 106.59 | 0.304 | 0.796 | 3.27 → 4.27 |
 
 bpp = bit del file / tutti i parametri, ogni overhead incluso (codebook, scale, residui, embedding, head, metadati).
-¹ Le tabelle n-gram a 4 bit (26.9 GB) vengono lette dal file riga per riga, non tenute in memoria GPU. ² DeepSeek e GLM sono
+¹ Le tabelle n-gram a 4 bit (26.9 GB; Qwen4: 10.9 GB) vengono lette dal file riga per riga, non tenute in memoria GPU. ² DeepSeek e GLM sono
 pubblicati già a bassa precisione (FP8 + MXFP4: 166.88 GB; FP8: 328.33 GB); rispetto a quei file SUC1 è 1.7× e
-3.3× più piccolo. Tutti i file girano interamente in memoria; il file DeepSeek di qualità superiore che legge gli expert da SSD (streaming) è nella
+3.3× più piccolo. ⁷ PPL sulle prime 32 finestre da 2.048 token del test
+WikiText-2, non sul test completo. Tutti i file girano interamente in memoria; il file DeepSeek di qualità superiore che legge gli expert da SSD (streaming) è nella
 terza tabella e in §4.
 
 ### Velocità del runtime C++ SUC
@@ -48,6 +51,8 @@ token dello stesso testo lungo. TTFT = elaborazione del prompt + primo token.
 | Qwen3-8B | 76.3 | 128 · 0.11 s | 304 · 6.8 s | 231 | 106 · 308 s | 42.5 |
 | Qwen3.8-27B (side8) | 25.3 | 43 · 0.35 s | 93 · 22.0 s | 83 | 59 · 558 s | 20.6 |
 | Qwen3-30B-A3B | 82.4 | 199 · 0.08 s | 367 · 5.6 s | 243 | 101 · 324 s | 37.6 |
+| Qwen4-35B-A3B (side8) | 53.9 | 91 · 0.16 s | 658 · 3.1 s | 610 | 589 · 55.6 s | 46.5 |
+| Qwen4-35B-A3B (tcq22_e8) | 45.5 | 72 · 0.20 s | 633 · 3.3 s | 588 | 570 · 57.5 s | 39.9 |
 | Qwen3.8-Flash-Next (side8) | 28.3 | 55 · 0.27 s | 366 · 5.6 s | 343 | 219 · 150 s | 29.7 |
 | DeepSeek-V4-Flash (tcq) | 24.0 | 46 · 0.30 s | 182 · 11.3 s | 173 | 142 · 231 s | 13.7 |
 | GLM-5.3-Flash (tcq) | 22.2 | 35 · 0.41 s | 128 · 16.1 s | 113 | 97 · 339 s | 13.2 |
@@ -60,7 +65,7 @@ Il prefill del prompt a batch non è bit-identico al prefill token per token (KL
 Stessa macchina. KL sulle stesse posizioni e con lo stesso riferimento della tabella 1. Decode e prefill con prompt breve sullo stesso prompt.
 *Prefill lungo*: SUC a 32k token sul testo lungo condiviso; ds4 / llama.cpp / LM Studio = mediana sui prompt dell'hard suite
 da 4k–31k token (un insieme di prompt diverso: indicativo). *Hard suite*: 120 domande valutate (matematica, conoscenze,
-ragionamento, contesto lungo), stessi prompt per ogni sistema; Qwen3.8 side8: chunk 64, verifica del 19 ottobre 2026 ([fonte](optimization/QWEN_CHUNK_QUALIFICATION.md)).
+ragionamento, contesto lungo), stessi prompt per ogni sistema; Qwen3.8 side8: chunk 64, verifica del 19 ottobre 2026 ([fonte](optimization/QWEN_CHUNK_QUALIFICATION.md)); Qwen4: chunk 64 (side8) e 1024 (tcq22_e8), 18 dicembre 2026 ([fonte](optimization/QWEN4_CHUNK_QUALIFICATION.md)).
 
 | Modello | Sistema | File GB | KL | Decode tok/s | Prefill tok/s · TTFT, breve | Prefill tok/s · TTFT, 2k | Prefill lungo tok/s | Hard suite /120 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -79,6 +84,8 @@ ragionamento, contesto lungo), stessi prompt per ogni sistema; Qwen3.8 side8: ch
 | | GGUF Q4_K_M, LM Studio | 18.56 | 0.039 | 93.6 | 192 · 0.07 s | 1,455 · 1.4 s | — | — |
 | | GGUF Q8_0, LM Studio | 32.48 | 0.006 | 79.9 | 146 · 0.09 s | 1,642 · 1.2 s | — | — |
 | | MLX 4-bit, mlx-lm ³ | 17.2 | 0.081 | 74.8 | 753 (128 tok) | — · 1.5 s | — | — |
+| Qwen4-35B-A3B | **SUC1 side8** (chunk 64) | 31.49 | 0.061 | 53.9 | 91 · 0.16 s | 658 · 3.1 s | 589 | 105 |
+| | **SUC1 tcq22_e8** | 22.24 | 0.212 | 45.5 | 72 · 0.20 s | 633 · 3.3 s | 570 | 98 |
 | Qwen3.8-Flash-Next | **SUC1 side8** (chunk 64) | 96.32 | 0.060 | 28.3 | 55 · 0.27 s | 366 · 5.6 s | 219 | 100 |
 | | GGUF Q4, ds4 ⁵ | 177.28 | 0.061 | 33.6 | 47 · 0.31 s | — | 558 | 99 |
 | DeepSeek-V4-Flash | **SUC1 tcq** | 96.82 | 0.235 | 24.0 | 46 · 0.30 s | 182 · 11.3 s | 142 | 103 |
@@ -118,6 +125,19 @@ e conteggi dell'hard suite: R:`20261011T011939Z_gguf_eval_hard20_ds_iq2`,
 R:`20261011T075042Z_gguf_eval_hard20_glm_q2`, R:`20261011T132617Z_gguf_eval_hard20_q38_q4`,
 R:`20261011T213929Z_gguf_eval_hard20_llamacpp_q38_27b_q8_0`, R:`20261012T025455Z_gguf_eval_hard20_lms_q38_27b_8bit`
 e i file SUC di §7 (prefill mediano sui prompt ≥ 4k token; decode = mediana di (token − 1) / (tempo − prefill)).
+Qwen4-35B-A3B: qualità R:`20261212T230327Z_compress_qwen4_35b_a3b_side8`, R:`20261217T131708Z_cpp_kl_qwen4_35b_a3b_side8_cmp3`,
+R:`20261217T231617Z_l6t_qwen4_tcq22e8_scales_cpp_kl`, R:`20261217T231115Z_l6t_qwen4_tcq22e8_scales`; velocità R:`20261222T201524Z_gen_cpp_qwen4_35b_a3b_side8_short`,
+R:`20261222T201538Z_gen_cpp_qwen4_35b_a3b_side8_long2k_r1`,
+R:`20261222T201550Z_gen_cpp_qwen4_35b_a3b_side8_long2k_r2`,
+R:`20261222T201602Z_gen_cpp_qwen4_35b_a3b_side8_long2k_r3`,
+R:`20261222T201624Z_gen_cpp_qwen4_35b_a3b_side8_long8k`,
+R:`20261222T201727Z_gen_cpp_qwen4_35b_a3b_side8_long32k`,
+R:`20261222T202052Z_gen_cpp_recheck_short`,
+R:`20261222T201810Z_gen_cpp_qwen4_35b_a3b_tcq22e8_trained_long2k_r1`,
+R:`20261222T201821Z_gen_cpp_qwen4_35b_a3b_tcq22e8_trained_long2k_r2`,
+R:`20261222T201832Z_gen_cpp_qwen4_35b_a3b_tcq22e8_trained_long2k_r3`,
+R:`20261222T202113Z_gen_cpp_recheck_8k_a`,
+R:`20261222T202238Z_gen_cpp_recheck_32k`.
 
 ### 1b. Decode C++, build attuale
 

@@ -3,7 +3,16 @@ import Foundation
 // App-owned display text. Protocol names and user content never enter this catalog.
 enum StudioCatalog {
     static let english: [String:String] = [
+        "Richiesta interrotta.": "Request interrupted.",
+        "Contesto insufficiente per il risultato dello strumento.": "Insufficient context for the tool result.",
+        "Continuazione interrotta: compattazione non completata. Lo storico originale è conservato.": "Continuation stopped: compaction did not complete. Original history is preserved.",
+        "Risultato dello strumento conservato. Continuazione interrotta: modello non pronto.": "Tool result preserved. Continuation stopped: model not ready.",
+        "Attendi la fine del turno corrente prima di avviare uno strumento MCP manuale.": "Wait for the current turn to finish before running an MCP tool manually.",
         "Bloccata": "Blocked",
+        "Operazione sospesa": "Operation paused",
+        "result_offset oltre la fine del risultato MCP.": "result_offset is beyond the end of the MCP result.",
+        "Sospeso · cleanup del provider richiesto": "Paused · provider cleanup required",
+        "Server MCP sospeso: cleanup incompleto dichiarato non recuperabile dal provider. Risolvi il problema nell’app esterna e riconnetti il server dai Settings prima di riprovare.": "MCP server paused: the provider reported non-retryable incomplete cleanup. Resolve the issue in the external app and reconnect the server in Settings before trying again.",
         "Ciclo interrotto: tre operazioni consecutive identiche hanno restituito lo stesso risultato. Nessuna quarta esecuzione. Verifica il registro azioni e invia nuove istruzioni per riprendere.": "Loop stopped: three consecutive identical operations returned the same result. No fourth execution. Check the action log and send new instructions to resume.",
         "Gli aggiornamenti saranno inviati al prossimo passaggio tra le operazioni, senza interrompere la risposta corrente.": "Updates will be sent at the next boundary between operations, without interrupting the current response.",
         "{0} operazioni avviate": "{0} operations started",
@@ -714,6 +723,7 @@ enum StudioCatalog {
         "Il file è cambiato durante la pubblicazione.": "The file changed during publication.",
         "Copia artifact non disponibile su questo Mac. Gli export JSON contengono solo i metadati: salva i file separatamente.": "Artifact copy unavailable on this Mac. JSON exports contain metadata only: save files separately.",
         "Helper assente dal bundle: ricostruire l’app con scripts/build.sh.": "Helper missing from the bundle: rebuild the app with scripts/build.sh.",
+        "Helper dei comandi assente o non eseguibile.": "Command helper is missing or not executable.",
         "SKILL.md richiede name, description e istruzioni.": "SKILL.md requires name, description and instructions.",
         "Skill con risorse non disponibile.": "Skill resources unavailable.",
         "Carica il modello o configura il server remoto.": "Load a model or configure the remote server.",

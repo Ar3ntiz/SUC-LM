@@ -156,6 +156,10 @@ class Model {
   bool swiglu_fused() const;                         // the resolved ModelOptions::fuse_swiglu
   std::size_t fused_groups() const;                  // FusedLinear parts (row-concatenated projection groups)
   std::size_t moe_layers() const;                    // sparse (router + expert stacks) layers
+  // Optimistic streamed decode ($SUC_STREAM_OPTIMISTIC; suc/expert_stream.hpp OptimisticDecode): decode steps run that
+  // way, segment re-runs after a miss.
+  uint64_t optimistic_steps() const;
+  uint64_t optimistic_replays() const;
 
  private:
   struct Impl;

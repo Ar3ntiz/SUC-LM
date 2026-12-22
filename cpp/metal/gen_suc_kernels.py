@@ -14,6 +14,9 @@ and helper headers are copied verbatim from
                                 bodies and rotation._blocks_kernel(row_signs=True) (MoE expert stacks)
     suc.kernels.tcq_matmul      _TCQ_HEADER, _SRC ("vec"), _MMA_SRC ("mma"), _SWITCH_PROLOGUE (trellis-coded tensors
                                 and expert stacks)
+    suc.kernels.lrb_matmul      _HEADER, _VEC_SRC ("vec"), _TG_SRC ("tg"), _MMA_SRC ("mma"), _MMA2_SRC ("mma2"),
+                                _REC_ROWS + _REC_SRC ("rec"), _SWITCH_PROLOGUE (low-rank binary tensors and expert
+                                stacks; the grid-barrier kernel "one" is explicit-only in Python and not generated)
 
 so the numerics are those of the MLX kernels by construction; only the signatures (MLX generates them from
 input_names / template lists) are written here, in MLX's style. tests/unit/test_cpp_metal.py checks that the
@@ -308,6 +311,7 @@ template <typename TXX, typename TCC, typename TCV, typename TRC, typename TRV, 
 """ + _POS + " {\n" + cm._STRUCT_SRC + "}\n"]
     parts += _switch_sections()
     parts += _tcq_sections()
+    parts += _lrb_sections()
     src = "".join(parts)
     if ')SUCMSL"' in src:
         raise RuntimeError("the raw-string delimiter )SUCMSL\" appears in the kernel source")
@@ -462,6 +466,78 @@ def _tcq_sections() -> list[str]:
                   tmpl[kind] + f"[[kernel]] void suc_tcq_switch_{kind}_tab(\n" + sw_args
                   + "    const device ulong* eoff [[buffer(6)]],\n" + _POS + " {\n" + _TCQ_TAB_PROLOGUE + body[kind]
                   + "}\n"]
+    return parts
+
+
+# MLX attributes of the lrb kernels: _POS plus thread_index_in_threadgroup (MLX declares it as uint)
+_POS_LRB = _POS.replace("    uint simdgroup_index_in_threadgroup",
+                        "    uint thread_index_in_threadgroup [[thread_index_in_threadgroup]],\n"
+                        "    uint simdgroup_index_in_threadgroup")
+
+# Offset-table prologue of the lrb expert-stack kernels (C++ only), the analogue of _TCQ_TAB_PROLOGUE for
+# suc.kernels.lrb_matmul._SWITCH_PROLOGUE: tile t = grid.z uses expert eidx[t]; eoff (E, 3) ulong holds the element
+# offsets of the stage's sign words, its scale vector (stage 1: g, stage 2: h) and its post vector (stage 1: l,
+# stage 2: h); ~0 in slot 0 = empty slot of a mixed-codec sub-stack (the threadgroup returns).
+_LRB_TAB_PROLOGUE = """
+    {
+        uint suc_t = threadgroup_position_in_grid.z;
+        ulong suc_e = ulong(eidx[suc_t]);
+        if (eoff[3 * suc_e] == ~0ul) return;
+        bits += eoff[3 * suc_e];
+        sc += eoff[3 * suc_e + 1];
+        post += eoff[3 * suc_e + 2];
+        x += ulong(suc_t) * ulong(NB * XW);
+        y += ulong(suc_t) * ulong(NB * YW);
+    }
+"""
+
+
+def _lrb_sections() -> list[str]:
+    """Low-rank binary (lrb) kernels (suc.kernels.lrb_matmul): the two-stage "vec" / "tg" / "mma" / "mma2" bodies
+    (lrb_matmul_metal; template order = _stage's template list after TX, the dtype MLX derives from x / t), behind the
+    tile -> expert prologue (lrb_gather_matmul_metal) and behind the C++-only offset-table prologue; the one-launch
+    decode kernel "rec" (lrb_rec_metal). h, g, l are the f16 vectors of the file (= the arrays the Python runtime
+    binds)."""
+    import suc.kernels.lrb_matmul as lb
+
+    parts = [_section("suc.kernels.lrb_matmul._HEADER"), lb._HEADER]
+    head = "template <typename TX, int STAGE, int NP, int RANK, int RP, int IN, int OUT, int W, int XW, int YW, int NB,\n"
+    tmpl = {"vec": head + "          int KS, int NWL, int BT, int R, int SG, int MODE, typename TO>\n",
+            "tg": head + "          int CH, int BT, int R, int SG, int MODE, typename TO>\n",
+            "mma": head + "          typename TT, typename TO>\n",
+            "mma2": head + "          typename TO>\n"}
+    body = {"vec": lb._VEC_SRC, "tg": lb._TG_SRC, "mma": lb._MMA_SRC, "mma2": lb._MMA2_SRC}
+    src = {"vec": "_VEC_SRC", "tg": "_TG_SRC", "mma": "_MMA_SRC", "mma2": "_MMA2_SRC"}
+    args = """    const device TX* x [[buffer(0)]],
+    const device uint32_t* bits [[buffer(1)]],
+    const device half* sc [[buffer(2)]],
+    const device half* post [[buffer(3)]],
+"""
+    for kind in ("vec", "tg", "mma", "mma2"):
+        parts += [_section(f"suc_lrb_{kind}: suc.kernels.lrb_matmul.{src[kind]} (lrb_matmul_metal)"),
+                  tmpl[kind] + f"[[kernel]] void suc_lrb_{kind}(\n" + args + "    device TO* y [[buffer(4)]],\n"
+                  + _POS_LRB + " {\n" + body[kind] + "}\n"]
+        sw_args = args + "    const device uint32_t* eidx [[buffer(4)]],\n    device TO* y [[buffer(5)]],\n"
+        parts += [_section(f"suc_lrb_switch_{kind}: suc.kernels.lrb_matmul._SWITCH_PROLOGUE + {src[kind]} "
+                           f"(lrb_gather_matmul_metal)"),
+                  tmpl[kind] + f"[[kernel]] void suc_lrb_switch_{kind}(\n" + sw_args + _POS_LRB + " {\n"
+                  + lb._SWITCH_PROLOGUE + body[kind] + "}\n"]
+        parts += [_section(f"suc_lrb_switch_{kind}_tab: offset-table prologue (C++ only) + the same body"),
+                  tmpl[kind] + f"[[kernel]] void suc_lrb_switch_{kind}_tab(\n" + sw_args
+                  + "    const device ulong* eoff [[buffer(6)]],\n" + _POS_LRB + " {\n" + _LRB_TAB_PROLOGUE
+                  + body[kind] + "}\n"]
+    parts += [_section("suc_lrb_rec: suc.kernels.lrb_matmul._REC_ROWS + _REC_SRC (lrb_rec_metal)"), lb._REC_ROWS, """
+template <typename TX, int NP, int RANK, int RP, int IN, int OUT, int WIN, int WR, int BT, int R, int SG, int NTG,
+          typename TO>
+[[kernel]] void suc_lrb_rec(
+    const device TX* x [[buffer(0)]],
+    const device uint32_t* vt [[buffer(1)]],
+    const device half* g [[buffer(2)]],
+    const device half* l [[buffer(3)]],
+    const device uint32_t* u [[buffer(4)]],
+    const device half* h [[buffer(5)]],
+    device TO* y [[buffer(6)]],
+""" + _POS_LRB + " {\n" + lb._REC_SRC + "}\n"]
     return parts
 
 

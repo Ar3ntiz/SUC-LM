@@ -118,6 +118,141 @@ class AnalysisExperimentConfig:
     output_dir: str = "experiments/results"
 
 
+@dataclass(frozen=True)
+class SpectraConfig:
+    """LittleBit L0 spectral survey (docs/littlebit_plan.md §3 L0, suc.analysis.spectra).
+
+    Every selected eligible linear gets its full singular spectrum (Gram of the smaller side on the GPU in fp32,
+    eigenvalues on the CPU in fp64), the decay exponent gamma and the break-even verdicts at each budget; a stratified
+    sample (`sample_per_role` tensors per role) additionally gets a full SVD with the latent-geometry measurements
+    (lambda / kurtosis raw, random rotation, Joint-ITQ) and the actual Dual-SVID initialization error.
+    """
+    layers: tuple[int, ...] | None = None          # None = every layer
+    roles: tuple[str, ...] | None = None           # None = every eligible role of the adapter
+    experts_per_layer: int | None = None           # MoE: None = all experts, else a seeded sample per layer
+    budgets_bpw: tuple[float, ...] = (0.1, 0.55, 1.0, 1.5)
+    gamma_fit: Literal["full", "half", "logbins"] = "half"   # primary gamma (calibrated on Llama-2-7B, docs/littlebit_L0.md §3)
+    gamma_star: tuple[float, float, float] = (0.36, 0.41, 0.51)   # published break-even (raw, rotation, Joint-ITQ)
+    sample_per_role: int = 3                       # tensors per role with full SVD + geometry (0 = none)
+    sample_budgets_bpw: tuple[float, ...] | None = None   # None = budgets_bpw
+    itq_iters: int = 50
+    expert_batch: int = 32                         # experts per batched Gram on the GPU
+    eig_workers: int = 4                           # CPU threads running eigvalsh
+    geometry_workers: int = 4                      # processes running the sampled full-SVD / ITQ measurements
+    artifact_dir: str = "experiments/artifacts/spectra"
+    fisher_results: tuple[str, ...] = ()           # Phase 2 calibration JSONs to correlate with (optional)
+    lfs_reference: str | None = None               # "org/name@rev": compare shard sha256 with that repo's LFS hashes
+
+    def __post_init__(self) -> None:
+        if self.roles is not None:
+            from suc.models.adapters import ROLES
+            unknown = sorted(set(self.roles) - set(ROLES))
+            if unknown:
+                raise ValueError(f"spectra.roles: unknown role(s) {unknown}")
+        if not self.budgets_bpw or min(self.budgets_bpw) <= 0:
+            raise ValueError("spectra.budgets_bpw must be non-empty and positive")
+        if self.experts_per_layer is not None and self.experts_per_layer < 1:
+            raise ValueError("spectra.experts_per_layer must be >= 1 or null")
+        if (self.sample_per_role < 0 or self.itq_iters < 1 or self.expert_batch < 1 or self.eig_workers < 1
+                or self.geometry_workers < 1):
+            raise ValueError("spectra: sample_per_role >= 0, itq_iters / expert_batch / eig_workers >= 1")
+
+
+@dataclass(frozen=True)
+class SyntheticSpectraConfig:
+    """Synthetic break-even reproduction (LittleBit-2 §5.1): dim x dim matrices with sigma_k = k^-gamma and Haar
+    singular vectors; Dual-SVID (raw / rotation / Joint-ITQ) vs tiny-rank FP16 at equal bits."""
+    dim: int = 4096
+    gammas: tuple[float, ...] = tuple(round(0.1 + 0.025 * i, 3) for i in range(29))   # 0.1 .. 0.8
+    budgets_bpw: tuple[float, ...] = (0.1, 0.55, 1.0, 1.5)
+    itq_iters: int = 50
+    workers: int = 1                  # processes (one gamma each)
+
+
+@dataclass(frozen=True)
+class SpectraExperimentConfig:
+    name: str
+    model: ModelConfig | None = None
+    spectra: SpectraConfig = SpectraConfig()
+    synthetic: SyntheticSpectraConfig | None = None   # set = synthetic run (no model)
+    seed: int = 12345
+    output_dir: str = "experiments/results"
+
+    def __post_init__(self) -> None:
+        if (self.model is None) == (self.synthetic is None):
+            raise ValueError("spectra config: give exactly one of 'model' and 'synthetic'")
+
+
+@dataclass(frozen=True)
+class LrbSurveyConfig:
+    """LittleBit L1 per-tensor survey of the lrb codec (docs/littlebit_plan.md §3 L1, suc.analysis.lrb_survey).
+
+    Per selected tensor: one full SVD, then lrb encodings at every budget for every variant (raw Dual-SVID, random
+    latent rotation, Joint-ITQ, Joint-ITQ + l refit, Joint-ITQ with 2 paths; Joint-ITQ + input RHT at `rht_bpw`) in
+    CPU worker processes, and the `baselines` codecs (tcq / vq, encoded on the GPU in the main process); each
+    reconstruction is scored by relative weight MSE and by the KL of the single-tensor substitution vs the BF16 model
+    on `kl_sequences` x `kl_tokens` validation tokens of the Phase 2 corpus (calib_artifact)."""
+    layers: tuple[int, ...] | None = None             # None = every layer
+    roles: tuple[str, ...] | None = None              # None = every eligible role
+    experts_per_layer: int = 2                        # MoE: seeded sample of experts per (layer, role)
+    budgets_bpw: tuple[float, ...] = (0.3, 0.55, 0.8, 1.0, 1.5, 2.0)
+    variants: tuple[str, ...] = ("raw", "random", "itq", "itq_refit", "itq_p2")
+    rht_bpw: tuple[float, ...] = (1.0,)               # extra Joint-ITQ + input-RHT rows (ablation)
+    itq_iters: int = 50
+    baselines: tuple[CodecConfig, ...] = ()
+    kl: bool = True
+    kl_sequences: int = 8
+    kl_tokens: int = 1024
+    kl_chunk: int = 4
+    calib_artifact: str | None = None
+    workers: int = 8                                  # CPU processes encoding lrb (MLX CPU device)
+    worker_threads: int = 2                           # BLAS threads per worker
+    tmp_dir: str = "logs/lrb_survey_tmp"              # decoded fp16 weights in flight (deleted after scoring)
+    pred_budgets_bpw: tuple[float, ...] = (1.0,)      # L0 predictors (gamma_half, Lambda*) at these budgets
+
+    def __post_init__(self) -> None:
+        bad = sorted(set(self.variants) - {"raw", "random", "itq", "itq_refit", "itq_p2"})
+        if bad:
+            raise ValueError(f"lrb_survey.variants: unknown {bad}")
+        if self.roles is not None:
+            from suc.models.adapters import ROLES
+            if unknown := sorted(set(self.roles) - set(ROLES)):
+                raise ValueError(f"lrb_survey.roles: unknown role(s) {unknown}")
+        if not self.budgets_bpw or min(self.budgets_bpw) <= 0 or self.workers < 1 or self.itq_iters < 1:
+            raise ValueError("lrb_survey: budgets must be positive, workers / itq_iters >= 1")
+
+
+@dataclass(frozen=True)
+class LrbTimingConfig:
+    """Sequential encode-cost measurement (no other job on the machine): lrb encode of random matrices of the given
+    shapes at one budget, with the stage split (SVD / Joint-ITQ / rest); extrapolated to the shape census of
+    `census_results` (L0 spectra result JSONs: every eligible tensor's shape)."""
+    shapes: tuple[tuple[int, int], ...] = ()
+    bpw: float = 1.0
+    paths: int = 1
+    itq_iters: int = 50
+    svd: tuple[str, ...] = ("exact", "randomized")
+    device: Literal["cpu", "gpu"] = "gpu"
+    repeats: int = 1
+    census_results: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LrbSurveyExperimentConfig:
+    name: str
+    model: ModelConfig | None = None
+    lrb_survey: LrbSurveyConfig | None = None
+    timing: LrbTimingConfig | None = None
+    seed: int = 12345
+    output_dir: str = "experiments/results"
+
+    def __post_init__(self) -> None:
+        if (self.lrb_survey is None) == (self.timing is None):
+            raise ValueError("lrb survey config: give exactly one of 'lrb_survey' and 'timing'")
+        if self.lrb_survey is not None and self.model is None:
+            raise ValueError("lrb survey config: 'lrb_survey' needs 'model'")
+
+
 _CALIB_DOMAINS = ("natural", "code", "math", "math_competition", "instruction")
 # Calibration mixes (domain -> share of the calibration / validation windows; suc.data.sources):
 #   v1: every run before 2026-10-11 (math = GSM8K train only). Every committed config states it explicitly.
@@ -133,6 +268,19 @@ CALIB_MIX_V1 = {"natural": 0.35, "code": 0.25, "math": 0.2, "instruction": 0.2}
 CALIB_MIX_V2 = {"natural": 0.35, "code": 0.25, "math": 0.1, "math_competition": 0.1, "instruction": 0.2}
 CALIB_MIX_V3 = {"natural": 0.35, "code": 0.25, "math": 0.17, "math_competition": 0.03, "instruction": 0.2}
 CALIB_MIXES = {"v1": CALIB_MIX_V1, "v2": CALIB_MIX_V2, "v3": CALIB_MIX_V3}
+
+# QAT corpus v2 (docs/littlebit_qat_corpus_v2.md): domains, shares, tokens per row, per-domain eval set.
+QAT_V2_DOMAINS = ("english", "italian", "multilingual", "code", "math", "logic", "extended_reasoning", "chat_tool",
+                  "long_context")
+# Owner, 2026-12-14: no other languages; the "multilingual" domain (FineWeb-2, 7 languages) stays available for
+# explicit mixes but is not in the preset.
+QAT_MIX_V2 = {"english": 0.15, "italian": 0.20, "code": 0.15, "math": 0.15, "logic": 0.05,
+              "extended_reasoning": 0.15, "chat_tool": 0.10, "long_context": 0.05}
+QAT_MIXES = {"qat_v2": QAT_MIX_V2}
+QAT_V2_ROW_LEN = {"extended_reasoning": 16384, "long_context": 32768}
+QAT_V2_EVAL = {"english": (24, 2048), "italian": (24, 2048), "code": (24, 2048),
+               "math": (24, 2048), "logic": (24, 2048), "extended_reasoning": (16, 8192), "chat_tool": (24, 2048),
+               "long_context": (16, 32768)}      # eval domain -> (rows, tokens per row)
 
 
 @dataclass(frozen=True)
@@ -200,12 +348,195 @@ class CalibrationExperimentConfig:
 
 
 @dataclass(frozen=True)
+class QatCorpusConfig:
+    """LittleBit L2 QAT corpus (docs/littlebit_plan.md §3 L2, suc.data.qat_corpus): partition `qat`, 32-gram-disjoint
+    from every calibration / validation / OOD source, WikiText-2 (all splits) and every evaluation item.
+
+    sources "v1" (docs/littlebit_qat_corpus.md): the calibration-mix families; `mix` a domain -> share mapping or a
+    CALIB_MIXES preset (default v3); every row seq_len tokens.
+    sources "v2" (docs/littlebit_qat_corpus_v2.md): the QAT_V2_DOMAINS (`mix: qat_v2`), per-domain row lengths
+    (`row_len`, default QAT_V2_ROW_LEN: 2 k, extended reasoning 16 k, long context 32 k, one output bucket per
+    length) and a held-out per-domain eval set (`eval_rows` x `eval_row_len` per eval domain, default
+    QAT_V2_EVAL) that the corpus is 32-gram-disjoint from (n-grams occurring in >= eval_boilerplate_docs eval
+    documents are template text and exempt; counted)."""
+    target_tokens: int = 50_000_000            # v1; the source pins have headroom for >= 200 M
+    seq_len: int = 2048
+    mix: dict = field(default_factory=lambda: dict(CALIB_MIX_V3))
+    sources: Literal["v1", "v2"] = "v1"
+    row_len: dict = field(default_factory=dict)        # domain -> tokens per row; missing = seq_len (v2: preset)
+    eval_rows: dict = field(default_factory=dict)      # eval domain -> rows (v2: preset; v1: no eval set)
+    eval_row_len: dict = field(default_factory=dict)   # eval domain -> tokens per row (v2: preset)
+    eval_boilerplate_docs: int = 3
+    shard_rows: int = 4096                     # rows (sequences) per output shard
+    chunk_records: int = 2000                  # source records per resumable work unit
+    workers: int = 0                           # CPU processes; 0 = os.cpu_count()
+    overshoot: float = 1.15                    # collect this x the domain quota before dedup / packing
+    ngram_n: int = 32                          # disjointness n-gram (tokens) vs every forbidden text
+    eval_ngram_n: int = 13                     # extra n-gram (tokens) vs evaluation problem statements
+    dedup_sample_mod: int = 16                 # near-dup: keep n-gram hashes with h % mod == 0
+    dedup_threshold: float = 0.5               # drop a doc if >= this share of its sampled n-grams was already kept
+    keep_intermediate: bool = False            # keep per-source chunks and forbidden hash sets after success
+    artifact_dir: str = "experiments/artifacts/qat_corpus"
+    tokenizer_spec: str | None = None          # None = HF tokenizer of `model`; "hashword" = toy tokenizer (tests)
+
+    def __post_init__(self) -> None:
+        presets = {**CALIB_MIXES, **QAT_MIXES}
+        if isinstance(self.mix, str):
+            if self.mix not in presets:
+                raise ValueError(f"qat_corpus.mix: unknown preset {self.mix!r}; allowed {sorted(presets)}")
+            object.__setattr__(self, "mix", dict(presets[self.mix]))
+        domains = QAT_V2_DOMAINS if self.sources == "v2" else _CALIB_DOMAINS
+        if not isinstance(self.mix, dict) or set(self.mix) - set(domains):
+            raise ValueError(f"qat_corpus.mix: domains must be a subset of {domains} (sources {self.sources})")
+        if self.sources == "v2":
+            object.__setattr__(self, "row_len", {**QAT_V2_ROW_LEN, **self.row_len})
+            rows = dict(self.eval_rows) or {k: v[0] for k, v in QAT_V2_EVAL.items()}
+            object.__setattr__(self, "eval_rows", rows)
+            object.__setattr__(self, "eval_row_len", {d: self.eval_row_len.get(d, QAT_V2_EVAL.get(d, (0, 0))[1])
+                                                      for d in rows})
+        elif self.eval_rows or self.eval_row_len:
+            raise ValueError("qat_corpus: the per-domain eval set needs sources v2")
+        if set(self.row_len) - set(domains) or set(self.eval_rows) != set(self.eval_row_len):
+            raise ValueError("qat_corpus: row_len keys must be mix domains; eval_rows / eval_row_len the same keys")
+        if set(self.eval_rows) - set(QAT_V2_EVAL):
+            raise ValueError(f"qat_corpus.eval_rows: eval domains must be a subset of {tuple(QAT_V2_EVAL)}")
+        if any(int(v) < 1 for v in (*self.row_len.values(), *self.eval_rows.values(), *self.eval_row_len.values())) \
+                or self.eval_boilerplate_docs < 2:
+            raise ValueError("qat_corpus: row lengths / eval rows must be >= 1, eval_boilerplate_docs >= 2")
+        if abs(sum(self.mix.values()) - 1.0) > 1e-6:
+            raise ValueError(f"qat_corpus.mix must sum to 1, got {sum(self.mix.values())}")
+        if min(self.target_tokens, self.seq_len, self.shard_rows, self.chunk_records, self.ngram_n,
+               self.eval_ngram_n, self.dedup_sample_mod) < 1 or self.workers < 0:
+            raise ValueError("qat_corpus: sizes must be positive (workers >= 0)")
+        if self.overshoot < 1.0 or not 0.0 < self.dedup_threshold <= 1.0:
+            raise ValueError("qat_corpus: overshoot >= 1 and 0 < dedup_threshold <= 1")
+
+
+@dataclass(frozen=True)
+class QatCorpusExperimentConfig:
+    name: str
+    model: ModelConfig                         # whose tokenizer the corpus is cut with (Qwen3 / Llama-2 ...)
+    qat_corpus: QatCorpusConfig = QatCorpusConfig()
+    seed: int = 12345
+    output_dir: str = "experiments/results"
+
+
+@dataclass(frozen=True)
+class DomainEvalConfig:
+    """Per-domain PPL / KL / top-1 of a model vs its BF16 reference on a QAT v2 held-out eval set
+    (`suc eval-domains`, suc.evaluation.domain_eval). `student`: {"kind": "reference"} (sanity, KL 0),
+    {"kind": "affine", "bits", "group_size"} (MLX affine), {"kind": "encodings", "path"} (qat_store checkpoint) or
+    {"kind": "suc1", "path"} (a SUC1 file through the Python runtime)."""
+    eval_dir: str                              # <qat corpus artifact>/domain_eval (manifest.json + <domain>.npy)
+    student: dict = field(default_factory=lambda: {"kind": "reference"})
+    domains: tuple = ()                        # () = every domain of the eval set
+    max_rows: int = 0                          # rows per domain (0 = all)
+    top_k: int = 256                           # reference log-probs stored per position
+    device: Literal["gpu", "cpu"] = "gpu"
+    token_chunk: int = 0                       # > 0: rows longer than this run in token chunks (long context)
+    ref_dir: str | None = None                 # reference records; None = <eval_dir>/refs/<model hash[:16]>
+    exact_kl_rows: int = 0                     # rows of the first domain with the full-vocabulary KL (small models)
+
+    def __post_init__(self) -> None:
+        if self.top_k < 1 or self.max_rows < 0 or self.token_chunk < 0 or self.exact_kl_rows < 0:
+            raise ValueError("domain_eval: top_k >= 1, max_rows / token_chunk / exact_kl_rows >= 0")
+
+
+@dataclass(frozen=True)
+class DomainEvalExperimentConfig:
+    name: str
+    model: ModelConfig                         # the BF16 reference (and the student's base checkpoint)
+    domain_eval: DomainEvalConfig
+    seed: int = 12345
+    output_dir: str = "experiments/results"
+
+
+@dataclass(frozen=True)
+class LatentQatConfig:
+    """LittleBit L2 latent QAT run (`suc qat`, suc.quant.qat_run, docs/littlebit_L2.md). `codec` is a make_codec dict
+    applied to every selected block linear (lrb -> latent QAT; vq / additive / tcq -> continuous parts only, indices
+    fixed); `engine` holds suc.quant.qat_engine.QatEngineConfig fields (validated by the runner)."""
+    codec: dict
+    corpus_dir: str                            # qat corpus or paper-recipe corpus (manifest.json + shards)
+    corpus_rows: int                           # rows used (training + engine.eval_rows held out at the end)
+    work_dir: str                              # caches / checkpoints / block results (resumable)
+    corpus_offset: int = 0
+    seq_len: int = 2048
+    roles: tuple = ()                          # adapter roles to train; () = every eligible block linear
+    smoothsign_k: float = 100.0
+    estimator: Literal["smoothsign", "ste"] = "smoothsign"
+    compute_dtype: Literal["float32", "bfloat16", "float16"] = "float32"
+    engine: dict = field(default_factory=dict)
+    stages: tuple = ("block", "e2e")
+    eval_fp: bool = True                       # reference (unquantized) PPL / logits
+    eval_untrained: bool = True                # codec init without training
+    baselines: tuple = ()                      # make_codec dicts evaluated without training (e.g. tcq at matched bytes)
+    ppl_seq_len: int = 2048
+    ppl_max_tokens: int | None = None
+    kl_artifact: str | None = None             # Phase 2 *_data.safetensors (validation partition); None = corpus rows
+    kl_sequences: int = 32
+    kl_tokens: int = 512
+    cost_models: tuple = ()                    # model dirs (config.json) for the training-cost extrapolation
+    cost_tokens: int | None = None             # training tokens assumed for the extrapolation (None = this run's)
+    keep_work: bool = False
+    role_codecs: dict = field(default_factory=dict)   # adapter role -> make_codec dict overriding `codec` (e.g.
+                                               # tcq for the L0-flagged attn_q / linattn_z); same engine rules
+    init_blocks: str | None = None             # e2e-only: start from another run's block-stage results
+                                               # (<work_dir>/<name>/blocks of a run with keep_work: true)
+    e2e_teacher: Literal["resident", "targets"] = "resident"   # targets: the teacher is streamed once (D8) into
+                                               # stored top-k log-probs (+ block outputs), then only the student is
+                                               # resident; trains the block encodings' continuous parts (lrb: scales
+                                               # only, signs fixed) — models whose teacher + student do not fit
+    targets_top_k: int = 256
+    targets_hidden_blocks: tuple = ()          # blocks whose stored outputs enter the e2e hidden loss
+    targets_dir: str | None = None             # reuse the teacher targets of another run (same corpus rows /
+                                               # seq_len / top_k / hidden blocks, checked) instead of <work>/targets
+    kl_corpus_dir: str | None = None           # KL rows from another corpus (rows kl_offset ..) instead of the
+    kl_offset: int = 0                         # rows after this run's training rows (keeps KL comparable across corpora)
+    e2e_extra: tuple = ()                      # targets e2e: further corpus buckets of other row lengths, each
+                                               # {corpus_dir, rows, offset: 0, window: 0 (= its row length; > 0 cuts
+                                               # rows into windows of that many tokens)}; qat_engine.run_e2e_targets
+    init_suc1: str | None = None               # block stage from a SUC1 file, scales only: every tcq tensor of the
+                                               # file trains its row scales (streams fixed), every other encoded
+                                               # tensor is FROZEN at its decoded weight; `codec` / `roles` are unused.
+                                               # Block-streamed (D8): the route for files whose student does not fit
+                                               # resident (targets e2e); export: scripts/qat_tcq_scales_to_suc1.py
+    eval_after_block: bool = True              # whole-model PPL / KL after the block stage (decodes every encoding
+                                               # into the BF16 model: off for students larger than memory)
+    tcq_precompute: bool = True                # init_suc1: decode each tcq tensor's unscaled weight U once per block
+                                               # (input rotation only) and train W = diag(s) U + R
+    layers: tuple = ()                         # block-stage probes: train only these block indices (() = all)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.codec, dict) or "kind" not in self.codec:
+            raise ValueError("qat.codec must be a make_codec mapping with a 'kind'")
+        if self.corpus_rows < 2 or self.seq_len < 2:
+            raise ValueError("qat: corpus_rows and seq_len must be >= 2")
+        if set(self.stages) - {"block", "e2e"}:
+            raise ValueError(f"qat.stages: subset of ['block', 'e2e'], got {self.stages}")
+        if self.init_blocks is not None and "block" in self.stages:
+            raise ValueError("qat.init_blocks replaces the block stage; drop 'block' from qat.stages")
+        if self.init_suc1 is not None and (tuple(self.stages) != ("block",) or self.init_blocks is not None
+                                           or self.eval_untrained or self.baselines):
+            raise ValueError("qat.init_suc1: stages [block] only, no init_blocks / eval_untrained / baselines")
+
+
+@dataclass(frozen=True)
+class LatentQatExperimentConfig:
+    name: str
+    model: ModelConfig
+    qat: LatentQatConfig
+    seed: int = 12345
+    output_dir: str = "experiments/results"
+
+
+@dataclass(frozen=True)
 class CodecConfig:
     """One weight representation of the quality track (Q1–Q4); maps 1:1 onto suc.quant.codecs.make_codec.
     kind "mxfp4" is the native pass-through of MXFP4-at-source tensors (suc.quant.codecs.MXFP4Native: checkpoint codes +
     E8M0 scales verbatim, 4.25 bpw, zero error vs the D8 reference); in a greedy plan it is not scored on the Fisher
     (suc.pipeline.compress adds it with loss 0 to the tensors whose source is MXFP4) and takes no other field."""
-    kind: Literal["bf16", "affine", "scalar", "vq", "additive", "mxfp4", "tcq"]
+    kind: Literal["bf16", "affine", "scalar", "vq", "additive", "mxfp4", "tcq", "lrb"]
     bits: int | None = None               # affine
     group_size: int = 64                  # affine
     k: int = 256                          # scalar / vq / additive codebook entries
@@ -246,10 +577,20 @@ class CodecConfig:
     # tcq: BlockLDLQ with the full input second moment of every dense linear (recorded by suc quantize on
     # ldlq_sequences calibration sequences); name suffix "_ldlq"
     ldlq: bool = False
+    # lrb (suc.quant.lowrank_binary, docs/littlebit_plan.md): rank-r binary factors + fp16 h, g, l per path; exactly one
+    # of lrb_bpw (actual bits incl. scales / padding / metadata) or lrb_rank; `rotate` = input-side RHT (one-sided,
+    # rotate_out is ignored); lrb_rotation = latent rotation ("itq" = Joint-ITQ, lrb_itq_iters steps)
+    lrb_bpw: float | None = None
+    lrb_rank: int | None = None
+    lrb_paths: int = 1
+    lrb_rotation: Literal["none", "random", "itq"] = "itq"
+    lrb_itq_iters: int = 50
+    lrb_svd: Literal["exact", "randomized"] = "exact"
+    lrb_refit_l: bool = False
     name: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in ("bf16", "affine", "scalar", "vq", "additive", "mxfp4", "tcq"):
+        if self.kind not in ("bf16", "affine", "scalar", "vq", "additive", "mxfp4", "tcq", "lrb"):
             raise ValueError(f"codec kind {self.kind!r} unknown")
         if self.kind == "mxfp4" and (self.residual_fraction or self.activation_weighted or self.fold_rotation
                                      or self.fold_v_heads):
@@ -270,6 +611,11 @@ class CodecConfig:
             raise ValueError("ldlq needs kind tcq with the one-sided input rotation (rotate: true, rotate_out: false)")
         if self.codebook_scope == "expert_stack" and self.kind not in ("vq", "additive", "tcq"):
             raise ValueError(f"codebook_scope 'expert_stack' needs a vq / additive / tcq codec, got kind {self.kind!r}")
+        if self.kind == "lrb":
+            if (self.lrb_bpw is None) == (self.lrb_rank is None):
+                raise ValueError("codec kind 'lrb' needs exactly one of lrb_bpw / lrb_rank")
+            if self.fold_rotation or self.fold_v_heads or self.activation_weighted and self.rotate:
+                raise ValueError("codec kind 'lrb' takes no rotation folding, and activation_weighted needs rotate: false")
         m = self.num_codebooks if self.num_codebooks is not None else (2 if self.kind == "additive" else 1)
         if self.kind == "additive" and m < 2:
             raise ValueError("additive codec requires num_codebooks >= 2")
@@ -285,7 +631,8 @@ class CodecConfig:
                                 + (f"_r{self.refine_iters}" if self.refine_iters else ""),
                     "tcq": f"tcq_{self.tcq_code}_b{self.tcq_bits:g}_L{self.tcq_L}"
                            + (f"_v{self.tcq_V}" if self.tcq_V else "") + (f"_t{self.tcq_T}" if self.tcq_T != 256 else "")
-                           + rot}[self.kind] + aw
+                           + rot,
+                    "lrb": self._lrb_name()}[self.kind] + aw
             if self.codebook_scope == "expert_stack":
                 name += "_xs"
             if self.fold_rotation:
@@ -300,7 +647,20 @@ class CodecConfig:
                     name += "_cols" + (f"{self.residual_column_share:g}" if self.residual_column_share != 1.0 else "")
             object.__setattr__(self, "name", name)
 
+    def _lrb_name(self) -> str:
+        if self.kind != "lrb":
+            return ""
+        size = f"b{self.lrb_bpw:g}" if self.lrb_bpw is not None else f"r{self.lrb_rank}"
+        rot = {"none": "_raw", "random": "_rrot", "itq": f"_itq{self.lrb_itq_iters}"}[self.lrb_rotation]
+        return (f"lrb_{size}_p{self.lrb_paths}{rot}" + ("_rsvd" if self.lrb_svd == "randomized" else "")
+                + ("_rht" if self.rotate else "") + ("_refit" if self.lrb_refit_l else ""))
+
     def codec_dict(self) -> dict:
+        if self.kind == "lrb":
+            d = {"kind": "lrb", "paths": self.lrb_paths, "rotation": self.lrb_rotation, "itq_iters": self.lrb_itq_iters,
+                 "svd": self.lrb_svd, "rotate_in": self.rotate, "refit_l": self.lrb_refit_l}
+            d.update({"bpw": self.lrb_bpw} if self.lrb_bpw is not None else {"rank": self.lrb_rank})
+            return d
         keys = {"bf16": (), "mxfp4": (), "affine": ("bits", "group_size"), "scalar": ("k", "scope", "row_group"),
                 "vq": ("k", "block_size", "rotate", "kmeans_iters", "fit_blocks"),
                 "additive": ("k", "block_size", "num_codebooks", "rotate", "refine_iters", "kmeans_iters", "fit_blocks"),
@@ -505,6 +865,46 @@ def load_analysis_config(path: str | Path) -> AnalysisExperimentConfig:
         return analysis_config_from_dict(yaml.safe_load(f) or {})
 
 
+def spectra_config_from_dict(d: dict) -> SpectraExperimentConfig:
+    if not isinstance(d, dict):
+        raise ValueError("config: expected a mapping")
+    d = dict(d)
+    nested: dict[str, Any] = {"spectra": _build(SpectraConfig, d.pop("spectra", {}) or {}, "spectra")}
+    if "model" in d:
+        nested["model"] = _build(ModelConfig, d.pop("model"), "model")
+    if "synthetic" in d:
+        nested["synthetic"] = _build(SyntheticSpectraConfig, d.pop("synthetic") or {}, "synthetic")
+    return _build(SpectraExperimentConfig, d, "config", **nested)
+
+
+def lrb_survey_config_from_dict(d: dict) -> LrbSurveyExperimentConfig:
+    if not isinstance(d, dict):
+        raise ValueError("config: expected a mapping")
+    d = dict(d)
+    nested: dict[str, Any] = {}
+    if "model" in d:
+        nested["model"] = _build(ModelConfig, d.pop("model"), "model")
+    if "lrb_survey" in d:
+        ls = dict(d.pop("lrb_survey") or {})
+        base = tuple(_build(CodecConfig, c, "lrb_survey.baselines") for c in ls.pop("baselines", ()) or ())
+        nested["lrb_survey"] = _build(LrbSurveyConfig, ls, "lrb_survey", baselines=base)
+    if "timing" in d:
+        t = dict(d.pop("timing") or {})
+        t["shapes"] = tuple(tuple(int(x) for x in sh) for sh in t.get("shapes", ()))
+        nested["timing"] = _build(LrbTimingConfig, t, "timing")
+    return _build(LrbSurveyExperimentConfig, d, "config", **nested)
+
+
+def load_lrb_survey_config(path: str | Path) -> LrbSurveyExperimentConfig:
+    with open(path) as f:
+        return lrb_survey_config_from_dict(yaml.safe_load(f) or {})
+
+
+def load_spectra_config(path: str | Path) -> SpectraExperimentConfig:
+    with open(path) as f:
+        return spectra_config_from_dict(yaml.safe_load(f) or {})
+
+
 def calibration_config_from_dict(d: dict) -> CalibrationExperimentConfig:
     if not isinstance(d, dict):
         raise ValueError("config: expected a mapping")
@@ -522,6 +922,56 @@ def calibration_config_from_dict(d: dict) -> CalibrationExperimentConfig:
 def load_calibration_config(path: str | Path) -> CalibrationExperimentConfig:
     with open(path) as f:
         return calibration_config_from_dict(yaml.safe_load(f) or {})
+
+
+def qat_corpus_config_from_dict(d: dict) -> QatCorpusExperimentConfig:
+    if not isinstance(d, dict):
+        raise ValueError("config: expected a mapping")
+    d = dict(d)
+    if "model" not in d:
+        raise ValueError("config: missing required key(s) ['model']")
+    nested = {"model": _build(ModelConfig, d.pop("model"), "model"),
+              "qat_corpus": _build(QatCorpusConfig, d.pop("qat_corpus", {}) or {}, "qat_corpus")}
+    return _build(QatCorpusExperimentConfig, d, "config", **nested)
+
+
+def load_qat_corpus_config(path: str | Path) -> QatCorpusExperimentConfig:
+    with open(path) as f:
+        return qat_corpus_config_from_dict(yaml.safe_load(f) or {})
+
+
+def domain_eval_config_from_dict(d: dict) -> DomainEvalExperimentConfig:
+    if not isinstance(d, dict):
+        raise ValueError("config: expected a mapping")
+    d = dict(d)
+    missing = [k for k in ("model", "domain_eval") if k not in d]
+    if missing:
+        raise ValueError(f"config: missing required key(s) {missing}")
+    nested = {"model": _build(ModelConfig, d.pop("model"), "model"),
+              "domain_eval": _build(DomainEvalConfig, d.pop("domain_eval"), "domain_eval")}
+    return _build(DomainEvalExperimentConfig, d, "config", **nested)
+
+
+def load_domain_eval_config(path: str | Path) -> DomainEvalExperimentConfig:
+    with open(path) as f:
+        return domain_eval_config_from_dict(yaml.safe_load(f) or {})
+
+
+def latent_qat_config_from_dict(d: dict) -> LatentQatExperimentConfig:
+    if not isinstance(d, dict):
+        raise ValueError("config: expected a mapping")
+    d = dict(d)
+    missing = [k for k in ("model", "qat") if k not in d]
+    if missing:
+        raise ValueError(f"config: missing required key(s) {missing}")
+    nested = {"model": _build(ModelConfig, d.pop("model"), "model"),
+              "qat": _build(LatentQatConfig, d.pop("qat"), "qat")}
+    return _build(LatentQatExperimentConfig, d, "config", **nested)
+
+
+def load_latent_qat_config(path: str | Path) -> LatentQatExperimentConfig:
+    with open(path) as f:
+        return latent_qat_config_from_dict(yaml.safe_load(f) or {})
 
 
 def quantize_config_from_dict(d: dict) -> QuantizeExperimentConfig:
@@ -581,7 +1031,7 @@ def load_allocate_config(path: str | Path) -> AllocateExperimentConfig:
         return allocate_config_from_dict(yaml.safe_load(f) or {})
 
 
-AnyConfig = AllocateExperimentConfig | ExperimentConfig | AnalysisExperimentConfig | CalibrationExperimentConfig | QuantizeExperimentConfig
+AnyConfig = AllocateExperimentConfig | ExperimentConfig | AnalysisExperimentConfig | SpectraExperimentConfig | CalibrationExperimentConfig | QuantizeExperimentConfig
 
 
 def config_to_dict(cfg: AnyConfig) -> dict:

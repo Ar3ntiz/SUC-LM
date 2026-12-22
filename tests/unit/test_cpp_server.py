@@ -348,11 +348,12 @@ def _family_file(kind: str, tmp: Path) -> Path:
     import sys
     sys.path.insert(0, str(Path(__file__).parent))   # test_cpp_qwen4 imports its helpers as top-level modules
     from tests.unit.test_cpp_qwen4 import _compress
-    return _compress(tmp)
+    return _compress(tmp, **({"family": "qwen4_moe"} if kind == "qwen4_moe" else {}))
 
 
 @pytest.mark.parametrize("kind,extra", [("qwen3_moe", ()), ("qwen3_moe", ("--expert-budget", "64M")),
-                                        ("glm5_next", ()), ("deepseek_v4", ()), ("qwen4_exp", ())])
+                                        ("glm5_next", ()), ("deepseek_v4", ()), ("qwen4_exp", ()),
+                                        ("qwen4_moe", ())])
 def test_model_families_greedy_matches_generate(tmp_path, kind, extra) -> None:
     """Every graph of suc1-generate behind the server (and expert streaming): greedy /v1/completions text = the
     suc1-generate tokens up to the server's end token; streamed deltas join to it; chat renders the family template
@@ -437,3 +438,79 @@ def test_greedy_pipelined_decode_speed_matches_generate(srv_long) -> None:
     g, sv, se = min(gen_ms), min(srv_ms), min(sse_ms)
     print(f"decode ms/token: suc1-generate {g:.3f}, suc1-server {sv:.3f} (stream {se:.3f})")
     assert sv <= 1.1 * g and se <= 1.1 * g, (gen_ms, srv_ms, sse_ms)
+
+
+def _chunk_line(log: Path) -> str:
+    lines = [ln for ln in log.read_text().splitlines() if ln.startswith("suc1-server: prefill chunk ")]
+    assert len(lines) == 1, log.read_text()
+    return lines[0].removeprefix("suc1-server: ")
+
+
+@pytest.mark.parametrize("kind,extra,expected", [("qwen4_moe", (), "prefill chunk 64 (service default)"),
+                                                 ("qwen4_moe", ("--chunk", "32"), "prefill chunk 32 (--chunk)"),
+                                                 ("qwen3_moe", (), "prefill chunk 64 (service default)"),
+                                                 ("qwen3_moe", ("--chunk", "32"), "prefill chunk 32 (--chunk)"),
+                                                 ("deepseek_v4", (), "prefill chunk 64 (service default)"),
+                                                 ("glm5_next", (), "prefill chunk 512 (service default)"),
+                                                 ("glm5_next", ("--chunk", "32"), "prefill chunk 32 (--chunk)")])
+def test_unqualified_file_service_chunk(tmp_path, kind, extra, expected) -> None:
+    """A file with no recorded qualification keeps its family's service chunk (64; glm5_next 512); --chunk wins."""
+    f = _family_file(kind, tmp_path)
+    p, log, s = _start(f, _tokenizer(tmp_path / "tokenizer.json", 4096), tmp_path, *extra)
+    try:
+        assert _chunk_line(s["log"]) == expected
+    finally:
+        _stop(p, log)
+
+
+# Real Qwen4-35B-A3B files of the chunk qualification (docs/optimization/QWEN4_CHUNK_QUALIFICATION.md); paths on the
+# Studio by default, override with $SUC_Q4_TCQ22E8_FILE / $SUC_Q4_SIDE8_FILE. Skipped where the files are absent.
+_A = Path.home() / "Projects/SUC-LM/experiments/artifacts/compress"
+_Q4_FILES = {
+    # docs/optimization/CHUNK_QUALIFICATION_ALL_MODELS.md
+    "qwen3_8b": str(_A / "compress_qwen3_8b_final/container/model.suc1"),
+    "qwen3_30b_a3b": str(_A / "compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1"),
+    "qwen38_27b_side8": str(_A / "compress_qwen3.8_27b_side8/container/Qwen3.8_27b_side8/Qwen3.8_27B_side8.suc1"),
+    "ds4_tcq": str(_A / "compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1"),
+    "glm53_tcq": str(_A / "compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1"),
+    # final scales-trained files (scales-only KD of the two tcq files above)
+    "ds4_tcq_scales_rw": str(Path.home() / "Projects/SUC-LM/experiments/artifacts/tcqs/DeepSeek-V4-Flash_tcq_scales_rw.suc1"),
+    "glm53_tcq_scales_rw": str(Path.home() / "Projects/SUC-LM/experiments/artifacts/tcqs/glm5.3_flash_tcq_scales_rw.suc1"),
+    "tcq22e8": os.environ.get("SUC_Q4_TCQ22E8_FILE", str(Path.home() / "Projects/SUC-LM/experiments/artifacts/l6/"
+                                                                       "l6t_qwen4_tcq22e8_trained.suc1")),
+    "side8": os.environ.get("SUC_Q4_SIDE8_FILE", str(Path.home() / "Projects/SUC-LM/experiments/artifacts/compress/"
+                                                                   "compress_qwen4_35b_a3b_side8/container/model.suc1")),
+}
+
+
+@pytest.mark.model
+@pytest.mark.parametrize("which,extra,expected", [
+    ("tcq22e8", (), "prefill chunk 1024 (qualified for this file)"),
+    ("tcq22e8", ("--expert-budget", "2G"), "prefill chunk 1024 (qualified for this file)"),
+    ("tcq22e8", ("--chunk", "64"), "prefill chunk 64 (--chunk)"),
+    ("side8", (), "prefill chunk 64 (qualified for this file)"),
+    ("side8", ("--chunk", "1024"), "prefill chunk 1024 (--chunk)"),
+    ("qwen3_8b", (), "prefill chunk 1024 (qualified for this file)"),
+    ("qwen3_8b", ("--chunk", "64"), "prefill chunk 64 (--chunk)"),
+    ("qwen3_30b_a3b", (), "prefill chunk 1024 (qualified for this file)"),
+    ("qwen38_27b_side8", (), "prefill chunk 1024 (qualified for this file)"),
+    ("ds4_tcq", ("--expert-budget", "8G"), "prefill chunk 1024 (qualified for this file)"),
+    ("glm53_tcq", ("--expert-budget", "8G"), "prefill chunk 1024 (qualified for this file)"),
+    ("glm53_tcq", ("--expert-budget", "8G", "--chunk", "512"), "prefill chunk 512 (--chunk)"),
+    ("ds4_tcq_scales_rw", ("--expert-budget", "8G"), "prefill chunk 1024 (qualified for this file)"),
+    ("glm53_tcq_scales_rw", ("--expert-budget", "8G"), "prefill chunk 1024 (qualified for this file)")])
+def test_qualified_chunk_per_file(tmp_path, which, extra, expected) -> None:
+    """suc1-server picks the file's qualified prefill chunk from the SUC1 footer SHA-256 (tcq22_e8 trained: 1024,
+    side8: 64); an explicit --chunk wins. Only the load is exercised (warm-up step), no generation."""
+    f = Path(_Q4_FILES[which])
+    if not f.exists():
+        pytest.skip(f"{f} not present")
+    log = open(tmp_path / "server.log", "w")
+    p = subprocess.Popen([str(SERVER), str(f), "--port", "0", "--max-context", "4096", *extra],
+                         stdout=subprocess.PIPE, stderr=log, text=True, env={**os.environ, "HF_HUB_OFFLINE": "1"})
+    try:
+        line = p.stdout.readline()
+        assert line.startswith("listening on "), (tmp_path / "server.log").read_text()
+        assert _chunk_line(tmp_path / "server.log") == expected
+    finally:
+        _stop(p, log)

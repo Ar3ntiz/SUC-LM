@@ -987,6 +987,12 @@ std::string resolve_tokenizer_path(std::string_view tokenizer_id) {
     }
     path = (base / "snapshots" / rev / "tokenizer.json").string();
   }
+  // Qwen4 (qwen4_moe) ships its reference tokenizer as remote code over tiktoken and the same BPE vocabulary as a
+  // fast tokenizer only in tokenizer-compat/ (docs/arch/qwen4_moe.md §4; suc.models.streaming.tokenizer_dir)
+  if (!fs::exists(path, ec)) {
+    const fs::path compat = fs::path(path).parent_path() / "tokenizer-compat" / "tokenizer.json";
+    if (fs::exists(compat, ec)) path = compat.string();
+  }
   if (!fs::exists(path, ec))
     fail("tokenizer.json for '" + std::string(tokenizer_id) + "' not found: " + path +
          " (download it, e.g. huggingface_hub.hf_hub_download, or set HF_HUB_CACHE)");
@@ -995,6 +1001,50 @@ std::string resolve_tokenizer_path(std::string_view tokenizer_id) {
     if (got != sha) fail("sha256 mismatch for " + path + ": expected " + sha + ", got " + got);
   }
   return path;
+}
+
+std::string sibling_tokenizer(const std::string& model_path) {
+  namespace fs = std::filesystem;
+  const auto lower = [](std::string v) {
+    for (char& c : v)
+      if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return v;
+  };
+  const fs::path model(model_path);
+  const fs::path dir = model.has_parent_path() ? model.parent_path() : fs::path(".");
+  const std::string own = lower(model.stem().string()) + "-tokenizer.json";
+  std::string own_path, other;
+  std::size_t others = 0;
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string n = lower(it->path().filename().string());
+    std::error_code fe;
+    if (n[0] == '.' || n.size() < 5 || n.compare(n.size() - 5, 5, ".json") != 0 || n.find("tokenizer") == n.npos ||
+        n.find("config") != n.npos || !it->is_regular_file(fe))
+      continue;
+    if (n == "tokenizer.json") return it->path().string();
+    if (n == own) own_path = it->path().string();
+    other = it->path().string();
+    ++others;
+  }
+  return !own_path.empty() ? own_path : others == 1 ? other : std::string();
+}
+
+std::string resolve_tokenizer_path(std::string_view tokenizer_id, const std::string& model_path) {
+  try {
+    return resolve_tokenizer_path(tokenizer_id);
+  } catch (const TokenizerError&) {
+    const std::string path = sibling_tokenizer(model_path);
+    if (path.empty()) throw;
+    const std::string pre = ";tokenizer.json:sha256:";
+    if (const auto p = tokenizer_id.find(pre); p != tokenizer_id.npos) {
+      const std::string want(tokenizer_id.substr(p + pre.size())), got = sha256_hex_file(path);
+      if (got != want) fail("sha256 mismatch for " + path + ": expected " + want + ", got " + got);
+    } else if (tokenizer_id.find(';') != tokenizer_id.npos) {
+      throw;   // malformed id: not a missing file
+    }
+    return path;
+  }
 }
 
 namespace tok_detail {

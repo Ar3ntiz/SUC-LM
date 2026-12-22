@@ -117,14 +117,28 @@ def tiny_qwen4_exp_hf_weights(config: dict, seed: int = 0, dtype=None) -> dict:
     return hf
 
 
-def write_tiny_qwen4_exp(d, seed: int = 0, dtype=None, **text_over):
-    """Tiny qwen4_exp HF checkpoint directory (config.json + 2 safetensors shards + index); returns the path."""
+def tiny_qwen4_moe_config(layers: int = 4, **text_over) -> dict:
+    """HF-format config.json of a tiny qwen4_moe (Qwen/Qwen4-35B-A3B): the qwen4_exp structure under the released
+    names (docs/arch/qwen4_moe.md) plus the keys only the real Qwen4 config carries (mtp sub-dict, mamba_ssm_dtype)."""
+    cfg = tiny_qwen4_exp_config(layers, **text_over)
+    t = cfg["text_config"]
+    t.update(model_type="qwen4_moe_text", mamba_ssm_dtype="float32", mtp_num_hidden_layers=1,
+             mtp={"hybrid": True, "layer_types": ["full_attention"], "mtp_use_hidden_state_from_layer": None,
+                  "num_hidden_layers": 1, "rope_theta": 10000.0})
+    return {"architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
+            "tie_word_embeddings": False, "text_config": t,
+            "vision_config": {"model_type": "qwen4_moe_vision", "hidden_size": 16, "depth": 1}}
+
+
+def write_tiny_qwen4_exp(d, seed: int = 0, dtype=None, family: str = "qwen4_exp", **text_over):
+    """Tiny qwen4_exp (or, with family="qwen4_moe", qwen4_moe) HF checkpoint directory (config.json + 2 safetensors
+    shards + index); returns the path."""
     import json
     from pathlib import Path
 
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
-    cfg = tiny_qwen4_exp_config(**text_over)
+    cfg = {"qwen4_exp": tiny_qwen4_exp_config, "qwen4_moe": tiny_qwen4_moe_config}[family](**text_over)
     w = tiny_qwen4_exp_hf_weights(cfg, seed, dtype)
     names = sorted(w)
     shards = {"model-00001-of-00002.safetensors": names[: len(names) // 2],

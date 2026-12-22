@@ -12,7 +12,7 @@ struct MCPTool: Identifiable {
 }
 enum MCPSecrets {
     static func read(_ id: UUID) throws -> [String: String] {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.sucstudio.universal.mcp", kSecAttrAccount as String: id.uuidString, kSecReturnData as String: true]
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: StudioPlatform.keychainPrefix + ".mcp", kSecAttrAccount as String: id.uuidString, kSecReturnData as String: true]
         var result: CFTypeRef?; let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return [:] }
         guard status == errSecSuccess, let data = result as? Data else { throw MCPConnection.failure("Portachiavi MCP non accessibile (\(status)).") }
@@ -20,20 +20,35 @@ enum MCPSecrets {
     }
     static func write(_ value: [String: String], id: UUID) throws {
         let data = try JSONEncoder().encode(value)
-        let key: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.sucstudio.universal.mcp", kSecAttrAccount as String: id.uuidString]
+        let key: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: StudioPlatform.keychainPrefix + ".mcp", kSecAttrAccount as String: id.uuidString]
         let status = SecItemUpdate(key as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound { var add = key; add[kSecValueData as String] = data; guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw MCPConnection.failure("Impossibile salvare le credenziali MCP.") }; return }
         guard status == errSecSuccess else { throw MCPConnection.failure("Impossibile aggiornare le credenziali MCP.") }
     }
     static func remove(_ id: UUID) {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.sucstudio.universal.mcp", kSecAttrAccount as String: id.uuidString] as CFDictionary)
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: StudioPlatform.keychainPrefix + ".mcp", kSecAttrAccount as String: id.uuidString] as CFDictionary)
     }
 }
 // Credentials must never follow a redirect to another endpoint.
 final class MCPHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
+struct MCPToolFailure: LocalizedError {
+    let detail:String
+    let blocksConnection:Bool
+    var errorDescription:String? {detail}
+    static func cleanupBlocked(_ items:[String])->Bool {
+        items.contains { text in
+            guard let data=text.data(using:.utf8),let root=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+                  let error=root["error"] as? [String:Any] else{return false}
+            return error["code"] as? String=="cleanup_incomplete" && error["retryable"] as? Bool==false
+        }
+    }
+}
 @MainActor final class MCPConnection {
+    private(set) var blockedToolReason:String?
+    var blockedToolMessage:String? {blockedToolReason.map{_ in L("Server MCP sospeso: cleanup incompleto dichiarato non recuperabile dal provider. Risolvi il problema nell’app esterna e riconnetti il server dai Settings prima di riprovare.")}}
+
     static let maxSchemaBytes = 3 * 1024 * 1024
     static let maxResultBytes = 4 * 1024 * 1024
     // JSON escaping may expand one result byte to six wire bytes.
@@ -58,14 +73,23 @@ final class MCPHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
     func start() async throws -> [MCPTool] {
         if configuration.transport == "stdio" {
             guard configuration.executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: configuration.executable) else { throw Self.failure("Scegli il percorso assoluto di un eseguibile MCP locale.") }
-            let p = Process(), input = Pipe(), output = Pipe(), errors = Pipe(), lines = LineReader(maxBytes: Self.maxResponseBytes)
+            let p = Process(), input = Pipe(), output = Pipe(), errors = Pipe(), lines = LineReader(maxBytes: Self.maxResponseBytes, recoverAfterOversize: false)
             p.executableURL = URL(fileURLWithPath: configuration.executable); p.arguments = configuration.arguments
             p.environment = ProcessInfo.processInfo.environment.merging(configuration.environment ?? [:],uniquingKeysWith:{$1}).merging(credentials, uniquingKeysWith: { _, new in new })
             p.standardInput = input; p.standardOutput = output; p.standardError = errors
             output.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let bytes = handle.availableData
                 if bytes.isEmpty { handle.readabilityHandler = nil; Task { @MainActor in self?.stop() }; return }
-                lines.consume(bytes) { data in Task { @MainActor in self?.receive(data) } }
+                var events = [LineReader.Event]()
+                lines.consumeEvents(bytes) { events.append($0) }
+                Task { @MainActor in
+                    for event in events {
+                        switch event {
+                        case .line(let data): self?.receive(data)
+                        case .oversize: self?.stop()
+                        }
+                    }
+                }
             }
             // Drain diagnostic output, but never persist it (may contain server secrets).
             errors.fileHandleForReading.readabilityHandler = { handle in if handle.availableData.isEmpty { handle.readabilityHandler = nil } }
@@ -104,6 +128,7 @@ final class MCPHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
         return tools
     }
     func call(_ tool: MCPTool, arguments: [String: Any], timeout: Double? = nil) async throws -> String {
+        if let reason=blockedToolMessage {throw MCPToolFailure(detail:reason,blocksConnection:true)}
         let result = try await request("tools/call", ["name": tool.name, "arguments": arguments],timeout:timeout)
         var text: [String] = [], unsupported = 0
         for item in result["content"] as? [[String: Any]] ?? [] {
@@ -112,12 +137,20 @@ final class MCPHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
             else { unsupported += 1 }
         }
         if let structured = result["structuredContent"], JSONSerialization.isValidJSONObject(structured) {
-            text.append(String(decoding: try JSONSerialization.data(withJSONObject: structured, options: [.prettyPrinted, .sortedKeys]), as: UTF8.self))
+            let canonical=try JSONSerialization.data(withJSONObject:structured,options:[.sortedKeys])
+            let duplicate=text.contains { item in
+                guard let data=item.data(using:.utf8),let parsed=try? JSONSerialization.jsonObject(with:data),JSONSerialization.isValidJSONObject(parsed),
+                      let encoded=try? JSONSerialization.data(withJSONObject:parsed,options:[.sortedKeys]) else{return false}
+                return encoded==canonical
+            }
+            if !duplicate {text.append(String(decoding:canonical,as:UTF8.self))}
         }
         if result["isError"] as? Bool == true {
             let detail=text.joined(separator:"\n")
             guard detail.utf8.count<=Self.maxResultBytes else{throw Self.failure("Risultato MCP oltre 4 MiB. Restringi la richiesta; nessun taglio automatico.")}
-            throw Self.failure("Errore dello strumento: " + detail + Self.setupHint(detail))
+            let blocked=MCPToolFailure.cleanupBlocked(text)
+            if blocked {blockedToolReason=detail}
+            throw MCPToolFailure(detail:"Errore dello strumento: " + detail + Self.setupHint(detail)+(blocked ? "\n"+(blockedToolMessage ?? ""):""),blocksConnection:blocked)
         }
         guard !text.isEmpty else { throw Self.failure("Lo strumento non ha restituito testo utilizzabile dal modello.") }
         if unsupported > 0 { text.append("[\(unsupported) contenuti non testuali non inclusi.]") }
@@ -145,6 +178,9 @@ final class MCPHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
         writer.async { [weak self] in do { try input.write(contentsOf: data) } catch { Task { @MainActor in self?.stop() } } }
     }
     private func receive(_ data: Data) {
+        guard !stopped else { return }
+        // Stdio peers may emit empty/ASCII-whitespace keepalive lines, never arbitrary invalid JSON.
+        if data.allSatisfy({ $0 == 9 || $0 == 13 || $0 == 32 }) { return }
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { stop(); return }
         if let method = object["method"] as? String {
             if let id = object["id"] {

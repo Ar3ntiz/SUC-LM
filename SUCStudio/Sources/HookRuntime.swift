@@ -116,23 +116,46 @@ enum HookDefinition {
     }
 }
 
+struct HookStdinFailure: Sendable {
+    let posixCode: Int32
+    let detail: String
+    static func recognizing(_ error: Error) -> HookStdinFailure? {
+        var current = error as NSError
+        for depth in 0...2 {
+            if current.domain == NSPOSIXErrorDomain && current.code == Int(EPIPE) {
+                return HookStdinFailure(posixCode: EPIPE, detail: current.localizedDescription)
+            }
+            guard depth < 2, let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError else { break }
+            current = underlying
+        }
+        return nil
+    }
+}
+
 /// Separate from ordinary workspace commands: JSON stdin, separate bounded stdout/stderr, configurable lifetime.
 final class HookCommandRunner: @unchecked Sendable {
     private let lock=NSLock()
     private var process: Process?
     private var cancelled=false
     func cancel() {lock.lock();cancelled=true;let current=process;lock.unlock();if let current,current.isRunning {kill(-current.processIdentifier,SIGKILL);current.terminate()}}
-    func run(_ command: String, input: Data, root: URL, environment: [String:String], timeout: Double, helper: URL?) async throws -> (String,String,Int32) {
+    func run(_ command: String, input: Data, root: URL, environment: [String:String], timeout: Double, helper: URL?) async throws -> (stdout: String, stderr: String, status: Int32, stdinFailure: HookStdinFailure?) {
         try await withTaskCancellationHandler(operation:{try await Task.detached { [self] in
             try runBlocking(command,input:input,root:root,environment:environment,timeout:timeout,helper:helper)
         }.value},onCancel:{self.cancel()})
     }
-    private func runBlocking(_ command: String, input: Data, root: URL, environment: [String:String], timeout: Double, helper: URL?) throws -> (String,String,Int32) {
+    private func runBlocking(_ command: String, input: Data, root: URL, environment: [String:String], timeout: Double, helper: URL?) throws -> (stdout: String, stderr: String, status: Int32, stdinFailure: HookStdinFailure?) {
+        guard let helper, FileManager.default.isExecutableFile(atPath: helper.path) else {
+            throw ExtensionFiles.failure(L("Helper dei comandi assente o non eseguibile."))
+        }
         let p=Process(),stdin=Pipe(),stdout=Pipe(),stderr=Pipe()
-        if let helper {p.executableURL=helper;p.arguments=[command]}
-        else {p.executableURL=URL(fileURLWithPath:"/bin/zsh");p.arguments=["-c",command]}
+        p.executableURL=helper;p.arguments=[command]
         p.currentDirectoryURL=root;p.environment=ProcessInfo.processInfo.environment.merging(environment,uniquingKeysWith:{$1})
         p.standardInput=stdin;p.standardOutput=stdout;p.standardError=stderr
+        // Suppress SIGPIPE only for this writer; a closed hook stdin must surface as a write error.
+        guard fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            let failure = errno
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
+        }
         let out=HookBytes(),err=HookBytes()
         stdout.fileHandleForReading.readabilityHandler={out.append($0.availableData)}
         stderr.fileHandleForReading.readabilityHandler={err.append($0.availableData)}
@@ -140,15 +163,22 @@ final class HookCommandRunner: @unchecked Sendable {
         do {try p.run();process=p;lock.unlock()} catch {lock.unlock();throw error}
         let timer=DispatchWorkItem{self.cancel()};DispatchQueue.global().asyncAfter(deadline:.now()+timeout,execute:timer)
         defer {timer.cancel();stdout.fileHandleForReading.readabilityHandler=nil;stderr.fileHandleForReading.readabilityHandler=nil}
-        do {try stdin.fileHandleForWriting.write(contentsOf:input);try stdin.fileHandleForWriting.close()}
-        catch {cancel();throw error}
+        var stdinFailure: HookStdinFailure?
+        do { try stdin.fileHandleForWriting.write(contentsOf: input) }
+        catch {
+            guard let failure = HookStdinFailure.recognizing(error) else { cancel(); throw error }
+            stdinFailure = failure
+        }
+        // Only a recognized write EPIPE is recoverable; close failures retain the old error path.
+        do { try stdin.fileHandleForWriting.close() }
+        catch { cancel(); throw error }
         p.waitUntilExit();timer.cancel()
-        if helper != nil {kill(-p.processIdentifier,SIGKILL)}
+        kill(-p.processIdentifier,SIGKILL)
         stdout.fileHandleForReading.readabilityHandler=nil;stderr.fileHandleForReading.readabilityHandler=nil
         out.append(stdout.fileHandleForReading.readDataToEndOfFile());err.append(stderr.fileHandleForReading.readDataToEndOfFile())
         lock.lock();let stopped=cancelled;process=nil;lock.unlock()
         if stopped {throw ExtensionFiles.failure("Hook interrotto o timeout scaduto.")}
-        return (out.string,err.string,p.terminationStatus)
+        return (out.string,err.string,p.terminationStatus,stdinFailure)
     }
 }
 private final class HookBytes: @unchecked Sendable {
@@ -193,6 +223,7 @@ extension StudioStore {
         let id=UUID().uuidString;operationJournal.update(id:id,title:"Hook · "+hook.name,state:"In corso",sessionID:session.id)
         do {
             let result:HookOutcome
+            var stdinFailure: HookStdinFailure?
             if hook.handlerType=="mcp_tool" {
                 guard event != "SessionEnd",let config=archive.settings.mcpServers?.first(where:{$0.enabled && $0.name==hook.server}),let client=mcpConnections[config.id],let tool=hook.tool else{throw ExtensionFiles.failure("MCP hook non collegato o evento non supportato.")}
                 let template=try JSONSerialization.jsonObject(with:Data((hook.inputJSON ?? "{}").utf8))
@@ -208,7 +239,15 @@ extension StudioStore {
                 let helper=helperURL ?? Self.commandHelper
                 let timeout=["SessionEnd","Interrupt"].contains(event) ? min(3,hook.timeout ?? 1) : min(3600,hook.timeout ?? 600)
                 let output=try await HookCommandRunner().run(hook.command,input:JSONSerialization.data(withJSONObject:input),root:root,environment:env,timeout:timeout,helper:helper)
-                result=try HookDefinition.outcome(stdout:output.0,stderr:output.1,status:output.2,event:event)
+                stdinFailure = output.stdinFailure
+                if let failure = stdinFailure { appendLog("Hook \(hook.name): stdin non completato (EPIPE): \(failure.detail)") }
+                let parsed = try HookDefinition.outcome(stdout:output.0,stderr:output.1,status:output.2,event:event)
+                if stdinFailure != nil {
+                    var restricted = HookOutcome()
+                    restricted.deny = parsed.deny
+                    if parsed.deny != nil && parsed.permission == false { restricted.permission = false }
+                    result = restricted
+                } else { result = parsed }
             }
             var bounded=result
             let limit=max(0,hook.additionalContextLimit ?? 2500)*4
@@ -218,7 +257,7 @@ extension StudioStore {
                 try text.write(to:url,atomically:true,encoding:.utf8)
                 return String(text.prefix(limit/2))+"\n[Output completo: \(url.path)]\n"+String(text.suffix(limit/2))
             }
-            operationJournal.update(id:id,state:"Completata");return bounded
+            operationJournal.update(id:id,state:stdinFailure == nil ? "Completata" : "Errore");return bounded
         } catch {operationJournal.update(id:id,state:"Errore");appendLog("Hook \(hook.name): \(error.localizedDescription)");return HookOutcome()}
     }
     func reviewHook(_ hook: StudioHook) {

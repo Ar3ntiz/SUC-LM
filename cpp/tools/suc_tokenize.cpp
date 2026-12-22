@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     if (!suc1.empty()) {
       OpenOptions opt;
       opt.verify_checksum = false;   // only the directory is needed here
-      tok_path = resolve_tokenizer_path(Suc1File::open(suc1, opt).tokenizer_id());
+      tok_path = resolve_tokenizer_path(Suc1File::open(suc1, opt).tokenizer_id(), suc1);
     }
     Tokenizer tok = Tokenizer::from_file(tok_path);
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

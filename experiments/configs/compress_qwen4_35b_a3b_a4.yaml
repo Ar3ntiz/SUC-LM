@@ -1,0 +1,37 @@
+# suc compress, Qwen/Qwen4-35B-A3B: uniform affine 4-bit group 64 (the arithmetic of MLX mx.quantize, bits 4,
+# group_size 64) on every eligible linear incl. routed / shared experts, embedding and LM head affine 4-bit as a
+# standard MLX 4-bit conversion; n-gram tables row-affine 4-bit (deployment form, as side8 / tcq*). Tensors the
+# adapter keeps raw (router, linear-attention in_proj_a / in_proj_b, indexer, norms) stay raw as in every other file.
+# The 4-bit reference row of the 3-way C++ comparison (a4 / side8 / tcq22_e8). calibrate / reference cloned from
+# compress_qwen4_35b_a3b_tcq20 (= side8's). Studio, MLX cache capped:
+#   HF_HUB_OFFLINE=1 nohup .venv/bin/python logs/suc_capped.py compress experiments/configs/compress_qwen4_35b_a3b_a4.yaml > logs/compress_qwen4_a4.log 2>&1 &
+name: compress_qwen4_35b_a3b_a4
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Users/username/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+  role: target
+calibration:
+  seq_len: 512
+  n_calibration: 512
+  n_validation: 128
+  n_ood: 64
+  mix: {natural: 0.35, code: 0.25, math: 0.2, instruction: 0.2}
+  micro_batch: 8
+plan:
+  mode: uniform
+  codec: affine_b4_g64
+  allocation_unit: expert_stack
+  candidates:
+    - {kind: affine, bits: 4}
+  embedding_codec: {kind: affine, bits: 4}       # embedding + LM head
+eval:
+  seq_len: 2048
+  max_tokens: null
+  kl_sequences: 16
+ngram_codec: {kind: row_affine, bits: 4}
+finetune: null
+rotation_groups: true
+verify_tensors: 16

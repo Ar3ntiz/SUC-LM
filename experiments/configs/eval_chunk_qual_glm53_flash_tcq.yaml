@@ -1,0 +1,26 @@
+# Fixed held-out qualification (docs/optimization/CHUNK_QUALIFICATION_ALL_MODELS_GATE.md); do not tune on these answers.
+# Same protocol as eval_chunk_qual_qwen4_*.yaml / eval_efficiency_q38_chunks.yaml: suite_hard20, greedy, paired service
+# default chunk (512) vs 1024 on the same frozen binary and file, experts resident.
+name: eval_chunk_qual_glm53_flash_tcq
+seed: 12345
+output_dir: experiments/results
+model:
+  id: zai-org/GLM-5.3-Flash
+  revision: eb9eb208eb0d988989d07a6a12d0fdeb5f52574a
+  role: target
+suite: experiments/eval/suite_hard20.json
+systems:
+  - name: chunk512_reference
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1
+    cpp_build: ~/suc-local/cpp-build-eam-qual
+    cpp_args: ["--chunk", "512"]
+  - name: chunk1024_candidate
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1
+    cpp_build: ~/suc-local/cpp-build-eam-qual
+    cpp_args: ["--chunk", "1024"]
+reference: chunk512_reference
+think_reply_reserve: 256
+teacher_forced_positions: 0
+compare_to: null

@@ -1,14 +1,14 @@
 {
   "macos": {
     "version": "1.4.9.05",
-    "build": 47,
+    "build": 49,
     "app_architectures": [
       "arm64",
       "x86_64"
     ],
     "engine_architecture": "arm64",
     "installer": "SUCStudio/dist/SUC-Studio-1.4.9.05-universal.pkg",
-    "sha256": "c58607a126c03bda05522d1cfdd66f7868c57882309dda34b9465f82ef7cea58",
+    "sha256": "33ac0c387ae2dea4d3dfbc38896741bdbe193b54eaa25225433a734668eee694",
     "signing": "ad-hoc; installer unsigned; not notarized"
   },
   "engine": {
@@ -24,63 +24,170 @@
     "sha256": "56725f8d78c0b658f37b1174b472d9ae4ef991efc0600ef118c5f63e1c8d5c6e"
   },
   "changes": [
-    "Inline tool_call markers attached to prose are recognized as noncanonical attempts, hidden in streaming/history view and sent to bounded model repair. Stored raw text is retained.",
-    "Function-style run_command(...) and suc_action(...) are never interpreted or executed. Only a strict canonical action from a later model response may execute.",
-    "Fourth consecutive identical operation is blocked after three equal terminal outcomes; job IDs/timings/control waits excluded from comparison. Job observations and cancellation remain exempt.",
-    "Original two-attempt/action-budget limits, approvals, Stop, queued steering and context protection retained."
+    "Semantic duplicate suppression only when a JSON text content is equivalent to structuredContent; distinct text/resources retained.",
+    "Valid MCP result limit remains 4 MiB. Internal tool-message limit accounts for up to sixfold JSON escaping (32 MiB plus header), with unchanged user input limit.",
+    "MCP result/error projections bound the JSON sent to the model to 8 KiB with explicit omissions; original action/message data retained, including historical messages.",
+    "Read exact retained job result fragments with mcp_status result_offset/result_limit; Unicode scalar offsets, 1–1000 limit, next cursor, session ownership, no provider execution/retry/approval.",
+    "Blocked operations use a paused-operation title instead of an execution-error title; loop protection remains enabled.",
+    "Bounded 128-entry/64 MiB preview cache checks original text for invalidation; no repeated full result decoding on unchanged messages."
   ],
   "tests": {
-    "format_and_streaming": "PASS Intel/native M1 Ultra: inline function, suc_action function and inline wrapped JSON examples; every streaming character prefix withheld from <t onward; original commentary preserved; code fences, inline code, quotes and blockquotes stay text; JSON argument literals preserved and mixed requests not executed. CRLF, Unicode commentary and escaped Markdown markers verified on both architectures.",
-    "real_recovery": "PASS Intel/native M1 Ultra: three GLM-like response formats cause exactly one validated file read after one repair; persistent invalid format stops at two repairs; length-truncated call not repaired; manual approval required; Stop prevents the corrected action and preserves paused queue; queued user update precedes automatic repair.",
-    "loop_guard": "PASS Intel/native M1 Ultra: canonical action and terminal-result comparison, volatile job IDs/timing/wait settings ignored; changed output, running records and different intervening actions are not blocked; MCP normalized results covered; job management exempt; reset permits new user turn.",
-    "real_commands": "PASS Intel/native M1 Ultra: temporary shell command appends exactly three markers; fourth blocked despite action limit 100; explicit new turn permits three more; same command with five changing outputs completes normally. Fixture explicitly awaits terminal results to avoid confusing a running job with completion under compiler load.",
-    "legacy_recovery": "PASS Intel/native M1 Ultra: original promise/action correction, two shared repairs, action limit, final/question/no-tools exclusions, manual approval, Stop and malformed Markdown to one artifact; raw tool wrapper suppression and normal-stop outer-object tolerance retained.",
-    "steering": "PASS Intel/native M1 Ultra: updates before operation, during real command and during approval; old proposal not run, revised approval required, UUID/attachments/draft/explicit instruction and prompt-hook preservation; no counter reset; completed result survives insufficient context.",
-    "queue_and_context": "PASS Intel/native M1 Ultra: FIFO, error/Stop pause and resume, archived queue recovery; full manual/auto 99% context and Unicode adaptive compaction suite, tool results retained on failure/cancel, usage and plugin policy.",
-    "localization": "PASS Intel/native M1 Ultra: EN default/legacy migration, IT persistence, catalog placeholders and shell prerequisites.",
-    "identity": "PASS: 1.4.9.05 build 47, retained bundle identity and migration guards, Apple Events declaration/localizations and app entitlement signing paths.",
-    "installer": "PASS: extracted 1.4.9.05 build 47, Universal app/command/terminal helpers and arm64 engine; deep/strict ad-hoc signature, app automation entitlement, Apple Events description in IT/EN, both HTML guides and release notes, unchanged engine content/helper hashes."
+    "mcp_payloads": "PASS Intel/native M1 Ultra, actual stdio and HTTP fixture responses: semantically equivalent text+structured JSON deduplicated, distinct annotation retained. A real 4 MiB control-character result expands to approximately 24 MiB in the job JSON and is retained in message history instead of rejected. Model JSON preview <=8192 bytes; archived raw text unchanged.",
+    "paging": "PASS Intel/native M1 Ultra: exact 1000-scalar fragments, start/middle/end cursors, non-ASCII scalar boundaries, continuation cursor, invalid limits rejected and cross-session reads denied. No repeated provider execution.",
+    "cache": "PASS Intel/native M1 Ultra final source: unchanged message preview stable; changed text with the same UUID invalidates the cached value; restoring original text produces the original preview.",
+    "context": "PASS native M1 Ultra final source: manual/auto/adaptive compaction, actual usage, remote limits, 99% threshold, queued continuation, Unicode, retained tool result and cancellation/error rollback, plugin invocation and policy.",
+    "regressions": "PASS native M1 Ultra before the transparent preview-cache addition: real shell commands beyond 30s, explicit timeout, cancellation/ownership, failed observation state, inline/streaming repair bounds, approval, Stop/steering priority, repeated-action guard, EN/IT localization. Final source separately rechecked on MCP payload/cache/context suites.",
+    "mcp_recovery": "PASS Intel/native M1 Ultra final source: existing manual approval, Stop, premature final-result waiting, non-retryable cleanup latch, recoverable input failure, blocked job reuse, queue pause and explicit reconnection preserved.",
+    "installer": "PASS: extracted 1.4.9.05 build 49, Universal app/command/terminal helpers and arm64 engine; deep/strict ad-hoc signature, app automation entitlement, Apple Events description in IT/EN, both HTML guides and release notes, unchanged engine content/helper hashes.",
+    "identity": "PASS: extracted 1.4.9.05 build 49, Universal app/command/terminal helpers, arm64 engine, deep/strict ad-hoc signature, Apple Events entitlement and IT/EN descriptions, unchanged engine content/helper hashes."
   },
   "limits": [
-    "Only synthetic localhost services and temporary-workspace commands were used. No commands, provider actions or binaries from the inspected live session were executed or modified.",
-    "Repair depends on the model emitting valid canonical JSON within the existing limits; unsupported positional syntax is not translated or guessed.",
-    "Loop detection is a conservative exact-operation/result heuristic, not semantic progress measurement or proof that repeated commands have no side effects. Changed arguments/results and intervening different actions do not trigger it.",
-    "For intentional long identical repetitions, use a single explicitly requested loop/report command or request another user turn. Active-turn steering does not reset the guard or action budget.",
-    "No installed-app GUI or live-model compatibility qualification; Universal compilation and Intel/native M1 fixture regressions are the verified scope. No new GPU/KL or performance claims."
+    "Synthetic local MCP tools and temporary workspace commands only. No REA/Hopper tool or binary from the active session was executed.",
+    "This fixes harness result delivery, not provider warnings, empty search results or model-generated commands.",
+    "Model preview is explicitly incomplete. Original result remains in archived messages/action records. Runtime job paging follows existing retention limits and does not survive app restart.",
+    "No installation, live-model GUI qualification, engine optimization or new GPU/KL claim."
   ],
-  "previous_build_46": {
+  "previous_build_48": {
     "macos": {
       "version": "1.4.9.05",
-      "build": 46,
+      "build": 48,
       "app_architectures": [
         "arm64",
         "x86_64"
       ],
       "engine_architecture": "arm64",
       "installer": "SUCStudio/dist/SUC-Studio-1.4.9.05-universal.pkg",
-      "sha256": "a991a7b5abe543756136b59c5fd684ae347dc182608a72cf523d110b06d6a593",
+      "sha256": "1da56a7eda9f61f661b8b2f058f681f263072967ef5a51e6580baa45bc6a1328",
       "signing": "ad-hoc; installer unsigned; not notarized"
     },
+    "engine": {
+      "parent_content_sha256": "fae7774eb1e37051dcde5230a622292bef5516a7974951870f00bc7e654a04ff",
+      "helper_sha256": "f0468298d4d07a1dc789464d8079a4017647f28d8c91bb67d181013a2733ed46",
+      "byte_identical_to_previous_release": true,
+      "memory_policy_changed": false,
+      "new_gpu_or_kl_benchmarks": false
+    },
+    "android": {
+      "version": "0.1.5",
+      "unchanged": true,
+      "sha256": "56725f8d78c0b658f37b1174b472d9ae4ef991efc0600ef118c5f63e1c8d5c6e"
+    },
     "changes": [
-      "FIFO user updates enter at safe boundaries, without cancelling or modifying the active decoder.",
-      "An unexecuted proposal is retained as superseded_action; its model context explicitly says it was not executed.",
-      "A pending approval is withdrawn with a negative resolution, never granted automatically. Any revised action retains its normal approval.",
-      "Completed tool result and pending correction are separate user-role messages in the next request; one generation per session.",
-      "Corrections preserve original action/repair/subtask limits, loaded explicit instructions, drafts, attachment identity and prompt hooks.",
-      "Insufficient context or oversized wire body preserves completed tool results; pending updates remain queued."
+      "Command output model projection limited to 8192 JSON UTF-8 bytes; Unicode-safe head/tail with explicit omissions and original cursors. Archived text/records unchanged. Applies to historical resend, compaction and estimates.",
+      "Automatic reads that fall behind the capture buffer now prefer the latest tail; explicit output offsets remain supported.",
+      "MCP and shell observations reflect terminal failure/cancellation; running observation itself completes without leaving a stale running record.",
+      "Structured cleanup_incomplete with retryable=false suspends tools on that MCP connection. Retrying through the agent is blocked before approval/execution and pauses a nonempty queue. Ordinary invalid-input failures remain correctable; explicit new connection resets the latch. Settings expose paused state."
     ],
     "tests": {
-      "steering": "PASS Intel/native M1 Ultra: real HTTP streaming; correction before write prevents wrong.txt; revised write produces exactly correct.txt; correction during one actual shell command is delivered after TOOL_SENTINEL with one result and one command; correction during pending manual approval withdraws old proposal without executing it and requires new approval.",
-      "hooks_and_limits": "PASS Intel/native M1 Ultra: UserPromptSubmit gets original/update text exactly once each with the same turn_id; original explicit instructions retained in final generation snapshot; action counts remain 1 for before/during and 2 for a revised approval, not reset by steering.",
-      "archive_and_context_failure": "PASS Intel/native M1 Ultra: queued UUID/attachments delivered once, unsent draft retained, Codable roundtrip; insufficient context with auto-compact disabled retains exactly one completed tool result and leaves update paused.",
-      "queue": "PASS Intel/native M1 Ultra: full FIFO streaming/tool fixture, attachment and unsent-draft preservation, background session/unread, error/cancel pause and explicit resume, restored queues paused, safe editing.",
-      "context": "PASS Intel/native M1 Ultra: full context/plugin fixture suite, manual/auto compact at 99%, adaptive Unicode summaries, queue continuation, actual usage, archive preservation, failure/Stop rollback and tool-result conservation.",
-      "continuation": "PASS Intel/native M1 Ultra: ordinary recovery still reads one real file, bounded malformed-action and promise repairs, action limit and Stop; pending user update precedes automatic repair with no unwanted action; no guessed execution or length-truncation repair; raw tool wrappers hidden and normal-stop outer-brace tolerance preserved.",
-      "localization": "PASS Intel/native M1 Ultra: EN default/legacy migration, IT persistence, catalog interpolation/placeholders and shell prerequisites.",
-      "identity": "PASS: 1.4.9.05 build 46 release identity, migration guards and retained Apple Events declaration/entitlement signing paths.",
-      "installer": "PASS: extracted 1.4.9.05 build 46, Universal app/command/terminal helpers and arm64 engine; deep/strict ad-hoc signature, app automation entitlement, Apple Events description in IT/EN, both HTML guides and release notes, unchanged engine content/helper hashes."
+      "installer": "PASS: extracted 1.4.9.05 build 48, Universal app/command/terminal helpers and arm64 engine; deep/strict ad-hoc signature, app automation entitlement, Apple Events description in IT/EN, both HTML guides and release notes, unchanged engine content/helper hashes.",
+      "command_output": "PASS Intel/native M1 Ultra: bounded JSON-escaped preview, Unicode/control characters, original archive unchanged, historical modelContent projection, consistent estimated context; original UTF-8 cursors and explicit offsets retained. Final automatic-tail overflow behavior verified on both architectures.",
+      "command_lifecycle": "PASS Intel/native M1 Ultra: real command beyond 30 seconds, no duplicate process, explicit timeout, cancellation including descendants, ownership, queue/Stop and input validation. Final real failed command_status record/output regression passed on Intel.",
+      "mcp_lifecycle": "PASS Intel/native M1 Ultra, stdio and HTTP: real 31-second calls, cancelled observers do not kill jobs, no retry on wait; explicit timeout/cancellation, original-result delivery, manual approval, Stop and archive recovery.",
+      "mcp_provider_recovery": "PASS Intel/native M1 Ultra, stdio and HTTP: invalid input remains correctable; explicit non-retryable cleanup failure latches the connection, later RPC rejected, agent creates no new job and pauses a nonempty queue; failed mcp_wait record marked error; explicit new connection succeeds.",
+      "parsing_and_loop_guard": "PASS native M1 Ultra: inline markers and all character prefixes, code/literal exclusions, canonical repair to real temporary read, bounded attempts, manual approval, Stop, queued update priority; fourth identical command blocked and new turn/changing output allowed.",
+      "context": "PASS native M1 Ultra: manual/automatic/adaptive compaction, Unicode, retained tools and failure/cancel rollback, actual usage, 99% threshold, remote limits, queue continuation and explicit/model plugin invocation.",
+      "localization": "PASS Intel/native M1 Ultra: EN default/legacy migration, persisted IT, interpolation/catalog placeholders and shell prerequisites.",
+      "identity": "PASS: 1.4.9.05 build 48, unchanged bundle identifier. Universal compilation, extracted package verification and deep/strict ad-hoc signature; unchanged engine helper and C++ content hashes."
     },
-    "source_commit": "ea0cf715f73c23d9322273ac220d9b458fa8fb0c",
-    "scope": "Historical build 46; its installer/checksum are available in that Git revision. The same version filename now holds build 47."
+    "limits": [
+      "Only temporary-workspace commands and synthetic localhost MCP tools used. No live-session commands or REA/Hopper tools executed.",
+      "Captured command output retains the preexisting 256 KiB ring buffer and 64 KiB reads, not the entire arbitrary-length process output. Model preview omissions are explicit.",
+      "Connection suspension recognizes the structured cleanup_incomplete code with explicit retryable=false only. Other provider failures retain the existing error and retry guard behavior.",
+      "External provider cleanup and generated scripts are not repaired by the harness. No installed GUI/live-model end-to-end test or GPU/KL/performance claim."
+    ],
+    "previous_build_47": {
+      "macos": {
+        "version": "1.4.9.05",
+        "build": 47,
+        "app_architectures": [
+          "arm64",
+          "x86_64"
+        ],
+        "engine_architecture": "arm64",
+        "installer": "SUCStudio/dist/SUC-Studio-1.4.9.05-universal.pkg",
+        "sha256": "c58607a126c03bda05522d1cfdd66f7868c57882309dda34b9465f82ef7cea58",
+        "signing": "ad-hoc; installer unsigned; not notarized"
+      },
+      "engine": {
+        "parent_content_sha256": "fae7774eb1e37051dcde5230a622292bef5516a7974951870f00bc7e654a04ff",
+        "helper_sha256": "f0468298d4d07a1dc789464d8079a4017647f28d8c91bb67d181013a2733ed46",
+        "byte_identical_to_previous_release": true,
+        "memory_policy_changed": false,
+        "new_gpu_or_kl_benchmarks": false
+      },
+      "android": {
+        "version": "0.1.5",
+        "unchanged": true,
+        "sha256": "56725f8d78c0b658f37b1174b472d9ae4ef991efc0600ef118c5f63e1c8d5c6e"
+      },
+      "changes": [
+        "Inline tool_call markers attached to prose are recognized as noncanonical attempts, hidden in streaming/history view and sent to bounded model repair. Stored raw text is retained.",
+        "Function-style run_command(...) and suc_action(...) are never interpreted or executed. Only a strict canonical action from a later model response may execute.",
+        "Fourth consecutive identical operation is blocked after three equal terminal outcomes; job IDs/timings/control waits excluded from comparison. Job observations and cancellation remain exempt.",
+        "Original two-attempt/action-budget limits, approvals, Stop, queued steering and context protection retained."
+      ],
+      "tests": {
+        "format_and_streaming": "PASS Intel/native M1 Ultra: inline function, suc_action function and inline wrapped JSON examples; every streaming character prefix withheld from <t onward; original commentary preserved; code fences, inline code, quotes and blockquotes stay text; JSON argument literals preserved and mixed requests not executed. CRLF, Unicode commentary and escaped Markdown markers verified on both architectures.",
+        "real_recovery": "PASS Intel/native M1 Ultra: three GLM-like response formats cause exactly one validated file read after one repair; persistent invalid format stops at two repairs; length-truncated call not repaired; manual approval required; Stop prevents the corrected action and preserves paused queue; queued user update precedes automatic repair.",
+        "loop_guard": "PASS Intel/native M1 Ultra: canonical action and terminal-result comparison, volatile job IDs/timing/wait settings ignored; changed output, running records and different intervening actions are not blocked; MCP normalized results covered; job management exempt; reset permits new user turn.",
+        "real_commands": "PASS Intel/native M1 Ultra: temporary shell command appends exactly three markers; fourth blocked despite action limit 100; explicit new turn permits three more; same command with five changing outputs completes normally. Fixture explicitly awaits terminal results to avoid confusing a running job with completion under compiler load.",
+        "legacy_recovery": "PASS Intel/native M1 Ultra: original promise/action correction, two shared repairs, action limit, final/question/no-tools exclusions, manual approval, Stop and malformed Markdown to one artifact; raw tool wrapper suppression and normal-stop outer-object tolerance retained.",
+        "steering": "PASS Intel/native M1 Ultra: updates before operation, during real command and during approval; old proposal not run, revised approval required, UUID/attachments/draft/explicit instruction and prompt-hook preservation; no counter reset; completed result survives insufficient context.",
+        "queue_and_context": "PASS Intel/native M1 Ultra: FIFO, error/Stop pause and resume, archived queue recovery; full manual/auto 99% context and Unicode adaptive compaction suite, tool results retained on failure/cancel, usage and plugin policy.",
+        "localization": "PASS Intel/native M1 Ultra: EN default/legacy migration, IT persistence, catalog placeholders and shell prerequisites.",
+        "identity": "PASS: 1.4.9.05 build 47, retained bundle identity and migration guards, Apple Events declaration/localizations and app entitlement signing paths.",
+        "installer": "PASS: extracted 1.4.9.05 build 47, Universal app/command/terminal helpers and arm64 engine; deep/strict ad-hoc signature, app automation entitlement, Apple Events description in IT/EN, both HTML guides and release notes, unchanged engine content/helper hashes."
+      },
+      "limits": [
+        "Only synthetic localhost services and temporary-workspace commands were used. No commands, provider actions or binaries from the inspected live session were executed or modified.",
+        "Repair depends on the model emitting valid canonical JSON within the existing limits; unsupported positional syntax is not translated or guessed.",
+        "Loop detection is a conservative exact-operation/result heuristic, not semantic progress measurement or proof that repeated commands have no side effects. Changed arguments/results and intervening different actions do not trigger it.",
+        "For intentional long identical repetitions, use a single explicitly requested loop/report command or request another user turn. Active-turn steering does not reset the guard or action budget.",
+        "No installed-app GUI or live-model compatibility qualification; Universal compilation and Intel/native M1 fixture regressions are the verified scope. No new GPU/KL or performance claims."
+      ],
+      "previous_build_46": {
+        "macos": {
+          "version": "1.4.9.05",
+          "build": 46,
+          "app_architectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "engine_architecture": "arm64",
+          "installer": "SUCStudio/dist/SUC-Studio-1.4.9.05-universal.pkg",
+          "sha256": "a991a7b5abe543756136b59c5fd684ae347dc182608a72cf523d110b06d6a593",
+          "signing": "ad-hoc; installer unsigned; not notarized"
+        },
+        "changes": [
+          "FIFO user updates enter at safe boundaries, without cancelling or modifying the active decoder.",
+          "An unexecuted proposal is retained as superseded_action; its model context explicitly says it was not executed.",
+          "A pending approval is withdrawn with a negative resolution, never granted automatically. Any revised action retains its normal approval.",
+          "Completed tool result and pending correction are separate user-role messages in the next request; one generation per session.",
+          "Corrections preserve original action/repair/subtask limits, loaded explicit instructions, drafts, attachment identity and prompt hooks.",
+          "Insufficient context or oversized wire body preserves completed tool results; pending updates remain queued."
+        ],
+        "tests": {
+          "steering": "PASS Intel/native M1 Ultra: real HTTP streaming; correction before write prevents wrong.txt; revised write produces exactly correct.txt; correction during one actual shell command is delivered after TOOL_SENTINEL with one result and one command; correction during pending manual approval withdraws old proposal without executing it and requires new approval.",
+          "hooks_and_limits": "PASS Intel/native M1 Ultra: UserPromptSubmit gets original/update text exactly once each with the same turn_id; original explicit instructions retained in final generation snapshot; action counts remain 1 for before/during and 2 for a revised approval, not reset by steering.",
+          "archive_and_context_failure": "PASS Intel/native M1 Ultra: queued UUID/attachments delivered once, unsent draft retained, Codable roundtrip; insufficient context with auto-compact disabled retains exactly one completed tool result and leaves update paused.",
+          "queue": "PASS Intel/native M1 Ultra: full FIFO streaming/tool fixture, attachment and unsent-draft preservation, background session/unread, error/cancel pause and explicit resume, restored queues paused, safe editing.",
+          "context": "PASS Intel/native M1 Ultra: full context/plugin fixture suite, manual/auto compact at 99%, adaptive Unicode summaries, queue continuation, actual usage, archive preservation, failure/Stop rollback and tool-result conservation.",
+          "continuation": "PASS Intel/native M1 Ultra: ordinary recovery still reads one real file, bounded malformed-action and promise repairs, action limit and Stop; pending user update precedes automatic repair with no unwanted action; no guessed execution or length-truncation repair; raw tool wrappers hidden and normal-stop outer-brace tolerance preserved.",
+          "localization": "PASS Intel/native M1 Ultra: EN default/legacy migration, IT persistence, catalog interpolation/placeholders and shell prerequisites.",
+          "identity": "PASS: 1.4.9.05 build 46 release identity, migration guards and retained Apple Events declaration/entitlement signing paths.",
+          "installer": "PASS: extracted 1.4.9.05 build 46, Universal app/command/terminal helpers and arm64 engine; deep/strict ad-hoc signature, app automation entitlement, Apple Events description in IT/EN, both HTML guides and release notes, unchanged engine content/helper hashes."
+        },
+        "source_commit": "ea0cf715f73c23d9322273ac220d9b458fa8fb0c",
+        "scope": "Historical build 46; its installer/checksum are available in that Git revision. The same version filename now holds build 47."
+      }
+    },
+    "test_evidence": {
+      "file": "docs/optimization/RELEASE_1.4.9.05_B48_TESTS.txt",
+      "sha256": "778739ff7b5c5fb0230beb2833458115d7b66aeb0ebcbc4457ef3b93026804c2"
+    }
+  },
+  "test_evidence": {
+    "file": "docs/optimization/RELEASE_1.4.9.05_B49_TESTS.txt",
+    "sha256": "edb5abdeee28a403a129b9752ed8bcdf108efbfff78b9927a4aec2d89e5dc392"
   }
 }

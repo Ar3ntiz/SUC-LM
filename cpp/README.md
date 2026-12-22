@@ -10,11 +10,11 @@ streaming and an OpenAI-compatible server. No dependencies beyond the macOS SDK.
 |---|---|---|
 | `qwen3`, `qwen3_moe` | Qwen3-0.6B / 8B / 30B-A3B | milestones 3–4 |
 | `qwen3_5` (dense on the `qwen4_exp` graph) | Qwen3.8-27B | Gated DeltaNet + gated attention |
-| `qwen4_exp` | Qwen3.8-Flash-Next | milestone 5; hyper-connections, QSA, PLE n-gram tables |
+| `qwen4_exp`, `qwen4_moe` | Qwen3.8-Flash-Next, Qwen4-35B-A3B | milestone 5; hyper-connections, QSA, PLE n-gram tables |
 | `deepseek_v4` | DeepSeek-V4-Flash | milestone 6; CSA / HCA, native MXFP4 and mixed expert stacks |
 | `glm5_next` | GLM-5.3-Flash | milestone 7; mHC, KDA, MLA + DSA |
 
-Every codec of the format is decoded (suc1-decode: raw, bf16, affine, scalar, vq, additive, tcq, native MXFP4); the
+Every codec of the format is decoded (suc1-decode: raw, bf16, affine, scalar, vq, additive, tcq, lrb, native MXFP4); the
 model graphs execute all of them except `scalar`. Decode steps are
 bit-identical to the Python runtime of the same file (hidden states and logits); the fast batched prefill is not
 (measured KL 0.0006–0.03, docs/compression_report.md §1c).
@@ -127,7 +127,7 @@ implicitly; `tests/unit/test_autotune.py` covers the tuner.
 - `suc1-decode FILE (--all | --tensor NAME ...) [--out DIR] [--format npy|raw] [--digest] [--threads N]`:
   decodes to float32 `.npy` (or raw `.f32`). `--digest` prints the SHA-256 of each decoded buffer, which
   allows comparison without writing gigabytes. The result never depends on `--threads`. Every SUC1
-  representation is decoded (raw, bf16, affine, scalar, vq, additive, tcq, native `mxfp4`: E2M1 low nibble first,
+  representation is decoded (raw, bf16, affine, scalar, vq, additive, tcq, lrb, native `mxfp4`: E2M1 low nibble first,
   E8M0 group scales, code 8 = +0, scale 255 rejected), bit-exact with `SucModel.decode_tensor`
   (tests/unit/test_cpp_decoder.py); the codec capability table is `suc/capabilities.py`.
 - `suc1-server`: numeric request fields are validated before any narrowing conversion (HTTP 400 naming the field;
@@ -617,6 +617,7 @@ detects staleness) take `\p{L}` / `\p{N}` / `\s` from HF `tokenizers`' own regex
 `unicodedata` differs on 4,924 letters and 80 numbers) and NFC from `unicodedata` minus the 109 characters HF's older
 NFC data does not normalize. The library has no chat template (the tool's `--chat` renders the single-turn Qwen3
 template); invalid UTF-8 input is rejected.
+When that lookup fails, the tools use the tokenizer next to the `.suc1` file: `tokenizer.json`, `<model name>-tokenizer.json`, or the folder's only `*tokenizer*.json` (sha256 checked when pinned).
 
 `suc1-generate --prompt "text" | --prompt-file F [--tokenizer tokenizer.json] [--text]`: encodes the prompt, prints
 `prompt: ids`, `generated: ids` and `text: <decoded generation>` (the last output, may span lines). `--chat [--system
@@ -1316,6 +1317,34 @@ experts). Tools: `suc1-linear --rows-exact`, `suc1-moe --stack P --mixed routed|
 Limits: the kernels take V in {1, 2}, T a multiple of 128 dividing in, kv <= L <= 24 (the SUC1 compute codes; `hyb` is not
 a SUC1 representation). No per-device tuning (fixed launch constants of the Python kernels). Speeds: the DeepSeek / GLM tcq rows of the table
 at the top.
+
+## Low-rank binary (lrb) tensors
+
+SUC1 representation `lrb` (docs/format.md §5.6, `global_flags` bit 3; Python: `suc.kernels.lrb_matmul.LrbLinear` /
+`LrbSwitchLinear`): Ŵ = Σ_p diag(h_p) S_U,p diag(l_p) S_Vt,p diag(g_p) with P = 1 or 2 paths of rank r, sign words u32,
+f16 scale vectors. Files without lrb tensors are unchanged (format_version 1).
+
+- **Kernels**: `gen_suc_kernels.py` emits `lrb_matmul._HEADER` and the two-stage bodies verbatim as
+  `suc_lrb_{vec,tg,mma,mma2}`, behind `_SWITCH_PROLOGUE` as `suc_lrb_switch_*` and behind a C++-only offset-table
+  prologue as `suc_lrb_switch_*_tab` (per-stage table of the sign words / scale / post vectors), and the one-launch
+  decode kernel `suc_lrb_rec` (`_REC_ROWS` + `_REC_SRC`).
+- **Reference decoder** (`src/decode.cpp`): every element accumulated in double over paths and rank, rounded once to
+  float32 (as `SucModel.decode_tensor`, in another summation order: at most one float32 ulp apart).
+- **`metal::Linear`**: the five arrays are read in place; dispatch = `lrb_matmul_metal(path="auto")`: `rec` at one
+  16-bit row when it fits (1 threadgroup for out <= 4096 and P·RP·in <= 12.6 M sign bits, 2 for larger out up to 7 M),
+  `mma2` (16-bit x, t in half) / `mma` (float32 x) from the tuned lrb `mma_min_batch` rows (default 32), else `tg` in
+  chunks of 8 rows (rows per simdgroup from the tuned lrb `vec_rows`, Python's tie rules). t lives in `Workspace::y32`.
+  One stage, never fused; `encode_rows_exact` runs one row at a time (the decode plan). An input rotation (`rotate_in`:
+  LrbLinear rotates in float32 and runs the float32 kernels) is refused at load.
+- **Expert stacks**: `SwitchLinear` over uniform lrb stacks, always the offset table (experts in place), every routed
+  row its own tile on `tg` (= `LrbSwitchLinear`, tile = 1, so expert tiles of the batched prefill only reorder rows);
+  not streamed, not inside mixed-codec stacks.
+- **Graphs**: qwen3 / qwen3_moe, qwen4_exp / qwen4_moe / qwen3_5, deepseek_v4 and glm5_next accept lrb projections.
+
+Tests: `tests/unit/test_cpp_lrb.py` (SUC1 round trip, decoder, Linear vs the CPU reference and bit-exact vs LrbLinear at
+f32 / f16 / bf16 on rec / tg / mma2 / mma and forced paths, row-exact batches, stacks in every layout and tiling, qwen3
+and qwen3_moe graphs teacher-forced against Python, batched prefill within rounding), `suc-metal-tests` (tuning
+lookups). Real-file check: `scripts/make_lrb_suc1.py` + `scripts/cpp_python_parity.py`.
 
 ## suc1-server: OpenAI-compatible HTTP server
 

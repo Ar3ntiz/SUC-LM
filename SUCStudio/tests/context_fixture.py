@@ -1,21 +1,85 @@
 """Offline context/compaction/plugin fixture, never contacts external endpoints."""
-import json,time
+import json,time,threading
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 attempts={}
+summary_release=threading.Event()
+final_release=threading.Event()
+ownership_final_bodies=[]
+body_lock=threading.Lock()
+body_requests=[]
+body_events={}
+body_latest={}
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def do_GET(self):
+        if self.path in ('/body-stats','/body-latest'):
+            with body_lock:
+                value={'requests':list(body_requests)} if self.path=='/body-stats' else dict(body_latest)
+            data=json.dumps(value).encode();self.send_response(200);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+        if self.path=="/ownership-bodies":
+            body=json.dumps({'bodies':ownership_final_bodies}).encode();self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body);return
         if self.path=="/stats":
             body=json.dumps({k:v for k,v in attempts.items() if isinstance(v,int)}).encode();self.send_response(200);self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body);return
         body=json.dumps({'data':[{'id':'context-fixture','max_model_len':4096}]}).encode()
         self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
     def do_POST(self):
-        value=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path.startswith('/body-release/'):
+            index=int(self.path.rsplit('/',1)[1])
+            with body_lock:event=body_events[index]
+            event.set();self.send_response(200);self.send_header('Content-Length','2');self.end_headers();self.wfile.write(b'{}');return
+        if self.path in ('/release-summary','/release-final'):
+            (summary_release if self.path=='/release-summary' else final_release).set()
+            self.send_response(200);self.send_header('Content-Length','2');self.end_headers();self.wfile.write(b'{}');return
+        wire_bytes=int(self.headers['Content-Length'])
+        value=json.loads(self.rfile.read(wire_bytes))
         messages=value['messages'];system=messages[0]['content'] if messages[0]['role']=='system' else ''
         summary=system.startswith('Riassumi fedelmente')
         assert value.get('think') is False and value.get('chat_template_kwargs',{}).get('enable_thinking') is False
         finish='stop';reasoning=''
 
+        if value['model']=='ownership-body-child':
+            # All replies are real proposals; queued user input supersedes them in the app.
+            goal=next(m['content'] for m in messages if m['role']=='user' and isinstance(m['content'],str) and m['content'].startswith('DELEGATE_BODY_SKILL:'))
+            text=json.dumps({'suc_action':{'name':'load_skill','arguments':{'id':goal.split(':',1)[1]}}})
+            with body_lock:
+                index=len(body_requests);event=threading.Event();body_events[index]=event
+                body_requests.append({'index':index,'wire_bytes':wire_bytes,'summary':summary})
+                body_latest.clear();body_latest.update(index=index,body=value,response_text=text)
+            self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+            if not event.wait(timeout=90):return
+            try:
+                self.wfile.write(('data: '+json.dumps({'choices':[{'delta':{'content':text}}]})+'\n\n').encode())
+                # No fabricated prompt-token anchor: the app must estimate the actual history.
+                self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');self.wfile.flush()
+            except (BrokenPipeError,ConnectionResetError):pass
+            return
+        if value['model'].startswith('ownership-summary-'):
+            if not summary:ownership_final_bodies.append(value)
+            key='ownership-summary-count' if summary else 'ownership-final-count'
+            attempts[key]=attempts.get(key,0)+1
+            # Barrier admission is observable through /stats; tests release it explicitly.
+            self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+            barrier=summary_release if summary else final_release
+            if not barrier.wait(timeout=20):return
+            text='MEMORY: historical data preserved.' if summary else 'OWNERSHIP_COMPACTION_FINAL'
+            if value['model']=='ownership-summary-delete-postsummary' and not summary:
+                latest=messages[-1]['content']
+                if isinstance(latest,str) and latest.startswith('DELEGATE_POSTSUMMARY_SKILL:'):
+                    skill_id=latest.splitlines()[0].split(':',1)[1]
+                    text=json.dumps({'suc_action':{'name':'load_skill','arguments':{'id':skill_id}}})
+            if value['model'] in ('ownership-summary-no-auto','ownership-summary-delete-prestart','ownership-summary-quit-prestart') and not summary:
+                latest=messages[-1]['content']
+                if isinstance(latest,str) and latest.startswith(('DELEGATE_LOAD_SKILL:','DELEGATE_DELETE_SKILL:','ORDINARY_QUIT_SKILL:')):
+                    text=json.dumps({'suc_action':{'name':'load_skill','arguments':{'id':latest.split(':',1)[1]}}})
+            try:
+                self.wfile.write(('data: '+json.dumps({'choices':[{'delta':{'content':text}}]})+'\n\n').encode())
+                final={'choices':[{'delta':{},'finish_reason':'stop'}]}
+                # New padded-goal case must estimate actual history, not an artificial 100-token anchor.
+                if value['model']!='ownership-summary-delete-postsummary':
+                    final['usage']={'prompt_tokens':100,'completion_tokens':8}
+                self.wfile.write(('data: '+json.dumps(final)+'\n\ndata: [DONE]\n\n').encode());self.wfile.flush()
+            except (BrokenPipeError,ConnectionResetError):pass
+            return
         if summary and value['model']=='summary-error':self.send_error(503);return
         if summary:
             assert len(messages)==2 and 'suc_action' not in system

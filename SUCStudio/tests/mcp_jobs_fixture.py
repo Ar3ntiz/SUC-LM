@@ -19,6 +19,17 @@ def reply(value):
             time.sleep(min(35,max(0,float(args.get('delay',0)))))
             text=args.get('text','done')
         result={'content':[{'type':'text','text':text}]}
+        if params['name']=='echo' and args.get('payload')=='duplicate':
+            data={'fixture': '\"\u0000🙂'*150000, 'nested':{'preserve':True}}
+            result={'content':[{'type':'text','text':json.dumps(data,ensure_ascii=False)}], 'structuredContent':data}
+        if params['name']=='echo' and args.get('payload')=='maximum':
+            result={'content':[{'type':'text','text':'\u0000'*(4*1024*1024)}]}
+        if params['name']=='echo' and args.get('payload')=='distinct':
+            result={'content':[{'type':'text','text':'extra annotation'}], 'structuredContent':{'preserve':True}}
+        if params['name']=='echo' and args.get('failure'):
+            error={'code': 'cleanup_incomplete' if args['failure']=='cleanup' else 'invalid_input', 'retryable':False, 'message':'Fixture provider failure'}
+            result={'isError':True, 'content':[{'type':'text','text':json.dumps({'error':error})}]}
+
     else: return {'jsonrpc':'2.0','id':value['id'],'error':{'code':-32601,'message':'unknown'}}
     return {'jsonrpc':'2.0','id':value['id'],'result':result}
 class Handler(BaseHTTPRequestHandler):

@@ -10,7 +10,8 @@ never measured here. So choices are *measured* once per device and cached:
     entry = {"codebook_in": {"<M>": "device" | "threadgroup"}, "measurements_us": {...}, "mlx": ..., "timestamp": ...,
              "rotation":         {"choice": {"<n>": {"layout": "blocks", "q": Q, "sg": S} | {"layout": "row"}}, ...},
              "fuse_elementwise": {"choice": {"norm": bool, "swiglu": bool}, ...},
-             "mma_min_batch":    {"choice": {"<M>": B}, ...}}
+             "mma_min_batch":    {"choice": {"<M>": B}, ...},
+             "lrb":              {"choice": {"vec_rows": {"<MODE>": {"<BT>": R}}, "mma_min_batch": B}, ...}}
 
 Sections (each with its own measurements and timestamp; a missing section is measured on the next ensure_tuned,
 so entries written by older versions are completed, not discarded):
@@ -21,6 +22,9 @@ so entries written by older versions are completed, not discarded):
                     (suc.runtime.compressed_model.fuse_elementwise)
   mma_min_batch     batch tile from which the simdgroup-matrix kernel beats the vec kernel, per M
                     (suc.kernels.vq_matmul.mma_min_batch)
+  lrb               low-rank binary kernels (suc.kernels.lrb_matmul): rows per simdgroup of the vec kernel per batch
+                    tile and the vec → mma crossover; measured only explicitly (tune_lrb / `--lrb`), never by
+                    ensure_tuned (timing runs need the LittleBit GPU lock)
 
 Kernels only *read* the cache (`lookup`, `rotation_choice`, ...); measuring happens explicitly, outside any
 traced/compiled graph, via `ensure_tuned()` (called when a compressed model is built) or `autotune()` /
@@ -44,6 +48,7 @@ from functools import lru_cache
 from typing import Callable
 
 import mlx.core as mx
+import numpy as np
 
 PLACEMENTS = ("device", "threadgroup")
 _memory: dict | None = None
@@ -455,6 +460,100 @@ def tune_mma_min_batch(*, key: str | None = None, ms: tuple[int, ...] = (1, 3), 
     return sec
 
 
+# ----------------------------------------------------------------------------- lrb kernels (L3)
+def lrb_choice(name: str, key: str | None = None):
+    """Cached lrb kernel choice ("vec_rows": {"<BT>": R}, "mma_min_batch": B) for this device, else None. Never
+    measures (tune_lrb does); SUC_AUTOTUNE=0 does not change reading."""
+    try:
+        return _entry(key).get("lrb", {}).get("choice", {}).get(name)
+    except Exception:   # noqa: BLE001 — no device / unreadable cache: built-in defaults
+        return None
+
+
+def _lrb_case(out: int, inp: int, bpw: float, n: int, seed: int = 0):
+    from suc.quant.lowrank_binary import rank_for
+    r = rank_for(out, inp, bpw)
+    wr, rp = -(-r // 32), 32 * (-(-r // 32))
+    rng = np.random.default_rng(seed)
+    copies = []
+    for _ in range(n):
+        u = mx.array(rng.integers(0, 2 ** 32, (1, out, wr), dtype=np.uint32))
+        vt = mx.array(rng.integers(0, 2 ** 32, (1, r, inp // 32), dtype=np.uint32))
+        copies.append((u, vt, mx.ones((1, out), mx.float16), mx.ones((1, inp), mx.float16),
+                       mx.full((1, r), 0.01, mx.float16)))
+    mx.eval(copies)
+    return r, copies
+
+
+def _lrb_time(fn, copies, reps: int, warmup_s: float = 1.0) -> float:
+    """min over reps of µs per call, all copies evaluated in one graph (cold-ish cache, no per-call sync), after
+    warmup_s of the same work (GPU clock ramp)."""
+    t_end = time.perf_counter() + warmup_s
+    while True:
+        mx.eval([fn(*c) for c in copies])
+        if time.perf_counter() > t_end:
+            break
+    best = float("inf")
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        mx.eval([fn(*c) for c in copies])
+        best = min(best, (time.perf_counter() - t0) / len(copies) * 1e6)
+    return best
+
+
+def tune_lrb(*, key: str | None = None, shapes=((12288, 4096), (4096, 12288)), bpw: float = 1.0,
+             target_mb: float = 64, reps: int = 7, modes=(0, 1), save: bool = True) -> dict:
+    """lrb kernels: rows per simdgroup of the decode kernel (suc.kernels.lrb_matmul.DECODE_KIND) per MODE and batch
+    tile (1, 2, 4, 8; candidates 1, 2, 4, 8), and the batch from which the mma kernel beats decode tiles
+    (candidates 16..64, MODE of fp16 x), summed over `shapes`. Each timing: 1 s warm-up, min over reps."""
+    from suc.kernels.lrb_matmul import DECODE_KIND, lrb_matmul_metal, vec_mode
+    key = key or device_key()
+    meas, rows_choice = {}, {}
+    cases = []
+    for out, inp in shapes:
+        nbytes = (out + inp) * rank_bytes_hint(out, inp, bpw)
+        cases.append(_lrb_case(out, inp, bpw, max(2, int(target_mb * 2 ** 20 // max(nbytes, 1)))))
+    for mode in modes:
+        rows_choice[str(mode)] = {}
+        for bt in (1, 2, 4, 8):
+            tot = {}
+            for (r, copies), (out, inp) in zip(cases, shapes):
+                x = mx.random.normal((bt, inp), key=mx.random.key(bt)).astype(mx.float16)
+                for rr in (1, 2, 4, 8):
+                    us = _lrb_time(lambda u, vt, h, g, l, rr=rr: lrb_matmul_metal(
+                        x, u, vt, h, g, l, rank=r, path=DECODE_KIND, rows=rr, mode=mode), copies, reps)
+                    meas[f"{DECODE_KIND}_m{mode}_b{bt}_r{rr}_{out}x{inp}"] = us
+                    tot[rr] = tot.get(rr, 0.0) + us
+            rows_choice[str(mode)][str(bt)] = min(tot, key=tot.get)
+    m16 = vec_mode(mx.float16)
+    wins = {}
+    for b in (16, 24, 32, 48, 64):
+        t = {"dec": 0.0, "mma": 0.0}
+        for (r, copies), (out, inp) in zip(cases, shapes):
+            x = mx.random.normal((b, inp), key=mx.random.key(b)).astype(mx.float16)
+            for pth in t:
+                us = _lrb_time(lambda u, vt, h, g, l, pth=pth: lrb_matmul_metal(
+                    x, u, vt, h, g, l, rank=r, path=DECODE_KIND if pth == "dec" else "mma",
+                    rows=rows_choice.get(str(m16), {}).get("8") if pth == "dec" else None), copies, reps)
+                meas[f"{pth}_b{b}_{out}x{inp}"] = us
+                t[pth] += us
+        wins[b] = t["mma"] < t["dec"]
+    bs = sorted(wins)
+    mma_min = next((b for i, b in enumerate(bs) if all(wins[c] for c in bs[i:])), bs[-1] + 1)
+    sec = {"choice": {"vec_rows": rows_choice, "mma_min_batch": mma_min}, "measurements_us": meas,
+           "shapes": [list(s) for s in shapes], "bpw": bpw, "decode_kind": DECODE_KIND, "mlx": mx.__version__,
+           "timestamp": _now()}
+    if save:
+        _save_section(key, "lrb", sec)
+    return sec
+
+
+def rank_bytes_hint(out: int, inp: int, bpw: float) -> int:
+    """Bytes of sign bits per unit of (out + in) at bpw (rank / 8), for sizing the cold-cache copy set."""
+    from suc.quant.lowrank_binary import rank_for
+    return max(1, rank_for(out, inp, bpw) // 8)
+
+
 def ensure_tuned(*, key: str | None = None, sections: tuple[str, ...] = SECTIONS, rotation_sizes=(),
                  hidden: int | None = None, intermediate: int | None = None, **kwargs) -> dict | None:
     """Measure what this device's cache entry lacks (no-op when complete or SUC_AUTOTUNE=0), return the entry.
@@ -507,6 +606,7 @@ if __name__ == "__main__":
     ap.add_argument("--hidden", type=int, default=4096)
     ap.add_argument("--intermediate", type=int, default=12288)
     ap.add_argument("--force", action="store_true", help="re-measure every section")
+    ap.add_argument("--lrb", action="store_true", help="(re-)measure the lrb kernel section")
     a = ap.parse_args()
     if a.force:
         autotune()
@@ -515,4 +615,6 @@ if __name__ == "__main__":
         tune_fuse_elementwise(a.hidden, a.intermediate)
     else:
         ensure_tuned(rotation_sizes=a.rotation_sizes, hidden=a.hidden, intermediate=a.intermediate)
+    if a.lrb:
+        tune_lrb()
     print(json.dumps({device_key(): _load().get(device_key())}, indent=1))

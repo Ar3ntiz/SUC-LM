@@ -47,7 +47,7 @@ a future version may add one under a new `format_version`).
 |---:|---|---|---|
 | 0 | `char[4]` | magic | `"SUC1"` |
 | 4 | `u32` | format_version | `1` |
-| 8 | `u64` | global_flags | bit 0 `HAS_CODEBOOKS`, bit 1 `HAS_RESIDUAL`, bit 2 `HAS_ROTATION`; other bits must be 0 (reader rejects unknown bits) |
+| 8 | `u64` | global_flags | bit 0 `HAS_CODEBOOKS`, bit 1 `HAS_RESIDUAL`, bit 2 `HAS_ROTATION`, bit 3 `HAS_LOWRANK_BINARY` (some tensor is `lrb`, §5.6); other bits must be 0 (reader rejects unknown bits) |
 | 16 | `u64` | number_of_tensors | must equal `len(directory.tensors)` |
 | 24 | `u64` | number_of_codebooks | must equal `len(directory.codebooks)` |
 | 32 | `u64` | directory_offset | always `64` |
@@ -105,14 +105,14 @@ once and referenced by the same id.
 | `name` | tensor name (checkpoint namespace) |
 | `shape` | logical shape of the decoded tensor |
 | `layout` | `"rows_u32le_bitstream"` for codec tensors (index layout, §7; also `tcq`, §5.5), `"mxfp4_u8_nibbles"` for `mxfp4` tensors (§5.4), `"row_major"` for raw tensors |
-| `representation_type` | `raw`, `bf16`, `affine`, `scalar`, `vq`, `additive`, `mxfp4`, `tcq` (base representation; residual is separate) |
+| `representation_type` | `raw`, `bf16`, `affine`, `scalar`, `vq`, `additive`, `mxfp4`, `tcq`, `lrb` (base representation; residual is separate) |
 | `codec` | codec name of the `Encoded` (e.g. `"vq+res0.005_fp16_magnitude"`), `null` for raw |
 | `params` | the codec's complete parameter dict (`Encoded.params`), including seeds, `index_bits`, rotation seeds; for residual tensors `params.base` holds the base codec's params. Experts of a shared expert stack (`suc.quant.stacks`) add `codebook_shared: true`, `codebook_owner` (true for expert 0 only: the shared codebook is counted in its accounting) and `codebook_stack` (the stacked mlx-lm name) to the base params; every expert references the same deduplicated codebook ids |
-| `block_size` | G for `vq`/`additive`, group size for `affine`, 32 (scale group) for `mxfp4`, T (sequence length) for `tcq`, 1 for `scalar`, `null` for `bf16`/`raw` |
+| `block_size` | G for `vq`/`additive`, group size for `affine`, 32 (scale group) for `mxfp4`, T (sequence length) for `tcq`, the rank r for `lrb`, 1 for `scalar`, `null` for `bf16`/`raw` |
 | `codebook_ids` | ids of the tensor's codebooks: M entries for `vq` (M=1) / `additive`, one per row group for `scalar`; `[]` otherwise |
 | `codebook_id` | `codebook_ids[0]` or `null` (spec §16 name; `codebook_ids` is the general form) |
 | `codebook_key` | array key under which the codebooks are reassembled (`"codebooks"` or `"base.codebooks"`), `null` if none |
-| `index_bits` | bits per stored index (`ceil(log2 K)`, affine: its bit width, `mxfp4`: 4, `tcq`: kv = k·V bits per trellis step), `null` for `bf16`/`raw` |
+| `index_bits` | bits per stored index (`ceil(log2 K)`, affine: its bit width, `mxfp4`: 4, `tcq`: kv = k·V bits per trellis step, `lrb`: 1 (sign bits)), `null` for `bf16`/`raw` |
 | `residual_type` | `none`, `sparse_fp16`, `sparse_int8`; `columns_fp16`, `columns_int8` for column-structured residuals (`params.structure = "columns"`, optional sparse tail with `params.n > 0`) |
 | `rotation` | `none`, `in` (input-side randomized Hadamard only), `out` (output-side only: `params.rotate_in = false`), `in_out` (both sides). Informative: decoders follow `params.rotate`, `rotate_in`, `rotate_out` (files written before `out` existed label output-only tensors `in_out`) |
 | `arrays` | the tensor's own payload segments (§5.3) — shared codebooks are not included |
@@ -124,8 +124,8 @@ once and referenced by the same id.
 
 | Key | Meaning |
 |---|---|
-| `key` | the `Encoded.arrays` key (`indices`, `row_scales`, `scales`, `biases`, `base.<key>`, `res_pos`, `res_val`, `res_scale`, `res_cols`, `res_colval`, `res_colscale`, `codes`, `chunks`) or `weight` for raw / bf16 tensors |
-| `part` | accounting part = payload section: `indices` (also `codes`, `chunks`), `scales`, `residual`, `raw` |
+| `key` | the `Encoded.arrays` key (`indices`, `row_scales`, `scales`, `biases`, `base.<key>`, `res_pos`, `res_val`, `res_scale`, `res_cols`, `res_colval`, `res_colscale`, `codes`, `chunks`, `u_sign`, `vt_sign`, `h`, `g`, `l`) or `weight` for raw / bf16 tensors |
+| `part` | accounting part = payload section: `indices` (also `codes`, `chunks`, `u_sign`, `vt_sign`), `scales`, `residual`, `raw` |
 | `dtype`, `shape` | storage dtype and shape of the bytes at `offset` (packed arrays: `u32`, `[rows, words_per_row]`) |
 | `offset`, `nbytes` | absolute offset (multiple of 64) and exact byte length |
 | `packed` | present for bit-packed arrays: `{"bits", "logical_dtype", "logical_shape"}` |
@@ -142,6 +142,7 @@ Bit-packed arrays: `indices` / `base.indices` at `index_bits`; `chunks` / `base.
 | `vq` / `additive` | codebooks `(M, K, G)`, `indices` u8/u16 `(M, out, in/G)`, `row_scales` f16 `(out,)` |
 | `mxfp4` | `codes` u8 `(out, in/2)` (section `indices`, not bit-packed: the bytes ARE the layout of §5.4), `scales` u8 `(out, in/32)` E8M0 exponents (section `scales`) |
 | `tcq` | `chunks` u8 `(out · in/T, T/V)` kv-bit step chunks, bit-packed per row at kv bits (§5.5: the packed rows are the tail-biting bitstreams), `row_scales` f16 `(out,)` |
+| `lrb` | `u_sign` u32 `(P, out, ⌈r/32⌉)`, `vt_sign` u32 `(P, r, in/32)` (sign words, section `indices`, not bit-packed: the words ARE the layout of §5.6), `h` f16 `(P, out)`, `g` f16 `(P, in)`, `l` f16 `(P, r)` (section `scales`) |
 | residual (any base) | base arrays prefixed `base.`, `res_pos` u32 `(n,)` sorted unique flat row-major positions, `res_val` f16 or i8 `(n,)`, `res_scale` f16 `()` (int8 only) |
 | column residual (`columns_*`) | as above (the sparse tail, `n` may be 0) plus `res_cols` u32 `(c,)` sorted unique input-column ids, `res_colval` f16 or i8 `(c, out)` (column-major: row j is the residual of input column `res_cols[j]`), `res_colscale` f16 `(c,)` (int8 only, one scale per column) |
 
@@ -198,6 +199,30 @@ read the streams in place; they use the affine form value = (raw − μ_j)·c_j 
 c_j = float32(gain / code_sd[j]) (kernel_consts). Readers that predate `tcq` reject it as an unknown
 representation_type (format_version stays 1).
 
+### 5.6 Low-rank binary (`representation_type` `lrb`)
+
+Rank-r binary factorization of `suc.quant.lowrank_binary` (LittleBit, docs/littlebit_plan.md): P = 1 or 2 paths
+(the residual path of P = 2 is fitted to the first path's error), each
+
+  Ŵ_p = diag(h_p) · S_U,p · diag(l_p) · S_Vt,p · diag(g_p),   Ŵ = Σ_p Ŵ_p (in the rotated basis with `rotate_in`)
+
+with sign matrices S_U,p ∈ {−1, +1}^(out × r), S_Vt,p ∈ {−1, +1}^(r × in) and f16 scale vectors h_p (out), l_p (r),
+g_p (in). Signs are stored as little-endian u32 words, bit 1 = +1, sign j of a row at bit `j mod 32` of word
+`j div 32`: `u_sign[p, i]` holds row i of S_U,p padded with zero bits to 32·⌈r/32⌉, `vt_sign[p, k]` row k of S_Vt,p
+(`in % 32 == 0`). These arrays are the kernels' execution layout (`suc.kernels.lrb_matmul`), read in place.
+Codec name `lrb_<size>_p<P>_<rotation><iters>` (e.g. `lrb_b1_p2_itq50`; informative), params include `rank`, `paths`,
+`rotation` (`none` / `random` / `itq`: how the signs were initialised; informative for decoders), optional `rotate_in`
+/ `seed_in` (input-side randomized Hadamard as `vq`'s `in` rotation; descriptor `rotation` `in`, else `none`), `seed`.
+No codebooks; a residual over an `lrb` base is not a SUC1 representation (writers refuse it).
+Decode: `W[i, j] = Σ_p Σ_k h_p[i] · S_U,p[i, k] · l_p[k] · S_Vt,p[k, j] · g_p[j]`, then `rht_inverse(W, seed_in)`
+with `rotate_in`. The reference decoders (`SucModel.decode_tensor`, the C++ `decode_base`) accumulate each element in
+float64 and round once to float32; they agree with the codec's float32 decode (`decode_lrb`, an MLX matmul) and with
+each other to float32 rounding (summation order), not bit for bit. Size: P · (r · (out + in) sign bits + 16 ·
+(out + r + in)) bits + word padding of u_sign rows. Readers that predate `lrb` reject it (unknown flag bit 3 and
+unknown representation_type); format_version stays 1, files without `lrb` tensors are unchanged. The C++ runtime runs
+it in place (`metal::Linear`, the kernels of `lrb_matmul_metal`: one-launch `rec` decode, `tg`, `mma2` / `mma`);
+`rotate_in` is not supported there yet.
+
 ## 6. Dtypes
 
 `bf16` (stored as its u16 bit pattern), `f16`, `f32`, `f64`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`,
@@ -249,9 +274,11 @@ CPU and the C++ decoder agree bit for bit).
 | `scalar` | `C_{r div row_group}[i] · s_r` |
 | `vq` / `additive` | `x = (Σ_m C_m[i_m]) · s_r` (sum in order m = 0..M-1, float32), then `rotation = in_out`: `Uᵀ x V` (`unrotate_weight(seed_in, seed_out)`), `in`: `x V` (`rht_inverse(seed_in)`), `out`: `Uᵀ x` (`rht_inverse(xᵀ, seed_out)ᵀ`) |
 | `tcq` | `x = value(s) · s_r` (§5.5, float32), then the rotation as `vq` |
+| `lrb` | Σ over paths and rank of `h · s_U · l · s_Vt · g` per element in float64, rounded once to float32 (§5.6), then the input rotation as `vq` |
 | residual | base decode, then (column residuals) `w[:, cols[j]] += colval[j] · colscale[j]` (float32), then `w[pos] += val` (int8: `val · res_scale`) |
 
-The tests require `decode_tensor(name)` to be bit-identical to `codec.decode(encoded)` for every codec kind.
+The tests require `decode_tensor(name)` to be bit-identical to `codec.decode(encoded)` for every codec kind except
+`lrb` (float64 reference vs the codec's float32 matmul: equal to float32 rounding, §5.6).
 
 ## 11. Size accounting
 

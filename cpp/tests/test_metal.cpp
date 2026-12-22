@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <cstring>
 #include <functional>
 #include <numeric>
@@ -408,10 +410,34 @@ static void test_moe_kernels(Context& ctx) {
   }
 }
 
+// lrb_matmul._vec_rows / mma_min_batch: the tuned choice (exact batch tile, else the nearest key, the first in file order
+// on a tie, as Python's min()), else VEC_R (nearest key, the smaller on a tie) and MMA_MIN_BATCH = 32
+static void test_lrb_tuning(const Context& dev) {
+  const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") + "/suc_lrb_tuning.json";
+  {
+    std::ofstream f(path);
+    f << "{\"" << dev.device_key() << "\": {\"lrb\": {\"choice\": {\"mma_min_batch\": 64, \"vec_rows\": "
+      << "{\"1\": {\"1\": 3, \"2\": 7, \"4\": 9, \"8\": 1}}}}}}";
+  }
+  Tuning t;
+  t.tuning_cache = path;
+  Context c(t);
+  CHECK(c.lrb_mma_min_batch() == 64);
+  CHECK(c.lrb_vec_rows(1, 1) == 3 && c.lrb_vec_rows(2, 1) == 7 && c.lrb_vec_rows(3, 1) == 7);
+  CHECK(c.lrb_vec_rows(6, 1) == 9 && c.lrb_vec_rows(16, 1) == 1);
+  CHECK(c.lrb_vec_rows(3, 0) == 2 && c.lrb_vec_rows(6, 0) == 1 && c.lrb_vec_rows(1, 0) == 4);   // mode 0: defaults
+  Tuning none;
+  none.tuning_cache = "-";
+  Context d(none);
+  CHECK(d.lrb_mma_min_batch() == 32 && d.lrb_vec_rows(3, 1) == 4 && d.lrb_vec_rows(8, 1) == 2);
+  std::remove(path.c_str());
+}
+
 int main() {
   try {
     test_conversions();
     Context ctx;
+    test_lrb_tuning(ctx);
     std::printf("device %s (%s), tuning cache %s, codebook_in(M=1) %s, mma_min_batch %d\n", ctx.device_name().c_str(),
                 ctx.architecture().c_str(), ctx.tuning_cache_found() ? "found" : "absent",
                 ctx.codebook_in(1).c_str(), ctx.mma_min_batch(1));

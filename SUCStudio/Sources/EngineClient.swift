@@ -2,22 +2,51 @@ import Foundation
 import Security
 
 final class LineReader {
+    enum Event {
+        case line(Data)
+        case oversize
+    }
     private var data = Data()
+    private var discarding = false
     private let lock = NSLock()
     private let maxBytes: Int
-    init(maxBytes: Int = 4 * 1024 * 1024) { self.maxBytes = maxBytes }
+    private let recoverAfterOversize: Bool
+    init(maxBytes: Int = 4 * 1024 * 1024, recoverAfterOversize: Bool = true) {
+        precondition(maxBytes >= 0)
+        self.maxBytes = maxBytes
+        self.recoverAfterOversize = recoverAfterOversize
+    }
     func consume(_ bytes: Data, receive: (Data) -> Void) {
-        lock.lock(); defer { lock.unlock() }
-        // The retained prefix has already been scanned and contains no newline.
-        // Scan only incoming bytes, avoiding quadratic work on large MCP results.
-        var searchStart = data.endIndex
-        data.append(bytes)
-        while let end = data[searchStart...].firstIndex(of: 10) {
-            let line = Data(data[..<end]); data.removeSubrange(...end)
-            if line.count <= maxBytes { receive(line) }
-            searchStart = data.startIndex
+        consumeEvents(bytes) { event in
+            if case .line(let line) = event { receive(line) }
         }
-        if data.count > maxBytes { data.removeAll() }
+    }
+    func consumeEvents(_ bytes: Data, receive: (Event) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        // Scan each incoming byte once; retained data has no LF and never exceeds the cap.
+        var start = bytes.startIndex
+        while start < bytes.endIndex {
+            let newline = bytes[start...].firstIndex(of: 10)
+            let end = newline ?? bytes.endIndex
+            if !discarding {
+                let count = bytes.distance(from: start, to: end)
+                if count > maxBytes - data.count {
+                    data.removeAll(keepingCapacity: true)
+                    discarding = true
+                    receive(.oversize)
+                } else {
+                    data.append(contentsOf: bytes[start..<end])
+                }
+            }
+            if let newline {
+                if !discarding { receive(.line(data)) }
+                data.removeAll(keepingCapacity: true)
+                if recoverAfterOversize { discarding = false }
+                start = bytes.index(after: newline)
+            } else {
+                break
+            }
+        }
     }
 }
 @MainActor final class EngineClient {
@@ -39,18 +68,34 @@ final class LineReader {
         let p = Process(); p.executableURL = helper
         let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
         p.standardInput = stdin; p.standardOutput = stdout; p.standardError = stderr
-        let lines = LineReader(), logs = LineReader()
+        let lines = LineReader(recoverAfterOversize: false), logs = LineReader()
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let bytes = handle.availableData; if bytes.isEmpty { handle.readabilityHandler = nil; return }
-            lines.consume(bytes) { line in
-                guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
-                Task { @MainActor in self?.enqueue(event) }
+            lines.consumeEvents(bytes) { frame in
+                switch frame {
+                case .oversize:
+                    Task { @MainActor in self?.failFraming(source: handle) }
+                case .line(let line):
+                    guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+                    Task { @MainActor in
+                        guard let self, self.output === handle else { return }
+                        self.enqueue(event, source: handle)
+                    }
+                }
             }
         }
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let bytes = handle.availableData; if bytes.isEmpty { handle.readabilityHandler = nil; return }
-            logs.consume(bytes) { line in
-                if let text = String(data: line, encoding: .utf8) { Task { @MainActor in self?.onLog?(text) } }
+            logs.consumeEvents(bytes) { frame in
+                let text: String?
+                switch frame {
+                case .line(let line): text = String(data: line, encoding: .utf8)
+                case .oversize: text = "Engine diagnostic line exceeds 4 MiB; discarded."
+                }
+                if let text { Task { @MainActor in
+                    guard let self, self.errors === handle else { return }
+                    self.onLog?(text)
+                } }
             }
         }
         p.terminationHandler = { [weak self] process in Task { @MainActor in
@@ -58,16 +103,34 @@ final class LineReader {
             self.output?.readabilityHandler = nil; self.errors?.readabilityHandler = nil
             self.input = nil; self.process = nil; self.onExit?(process.terminationStatus)
         }}
-        try p.run(); process = p; input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading; errors = stderr.fileHandleForReading
+        try p.run()
+        // A timer from the previous handle must neither own nor drain this run.
+        pendingEvents.removeAll(keepingCapacity: true); flushScheduled = false
+        process = p; input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading; errors = stderr.fileHandleForReading
     }
-    private func enqueue(_ event: [String: Any]) {
+    private func failFraming(source: FileHandle) {
+        guard output === source, let p = process else { return }
+        output?.readabilityHandler = nil; errors?.readabilityHandler = nil
+        output = nil; errors = nil
+        pendingEvents.removeAll(keepingCapacity: true); flushScheduled = false
+        onLog?("Engine protocol line exceeds 4 MiB; connection closed.")
+        try? input?.close(); input = nil
+        if p.isRunning {
+            p.terminate()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            }
+        }
+        // The existing identity-checked terminationHandler owns the sole onExit.
+    }
+    private func enqueue(_ event: [String: Any], source: FileHandle) {
         if event["event"] as? String == "delta", let last = pendingEvents.last, last["event"] as? String == "delta", last["id"] as? String == event["id"] as? String {
             var merged = last; let old = last["payload"] as? [String: Any] ?? [:]; let new = event["payload"] as? [String: Any] ?? [:]
             merged["payload"] = ["text": (old["text"] as? String ?? "") + (new["text"] as? String ?? "")]; pendingEvents[pendingEvents.count - 1] = merged
         } else { pendingEvents.append(event) }
         guard !flushScheduled else { return }; flushScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30.0) { [weak self] in
-            guard let self else { return }; let events = self.pendingEvents; self.pendingEvents.removeAll(keepingCapacity: true); self.flushScheduled = false
+            guard let self, self.output === source else { return }; let events = self.pendingEvents; self.pendingEvents.removeAll(keepingCapacity: true); self.flushScheduled = false
             for event in events { self.onEvent?(event) }
         }
     }
@@ -84,7 +147,7 @@ final class LineReader {
     }
 }
 enum KeyStore {
-    static let service = "local.sucstudio.universal.apikey"
+    static let service = StudioPlatform.keychainPrefix + ".apikey"
     static func read() throws -> String {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "server", kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var result: CFTypeRef?

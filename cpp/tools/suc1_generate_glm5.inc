@@ -163,7 +163,8 @@
       << ", \"prefill\": \"" << (!gopt.layer_prefill ? "token" : fast_prefill ? "batch" : "exact")
       << "\", \"prefill_gpu_s\": " << prefill_gpu_s
       << ", \"prefill_mode\": \"" << (fast_prefill && gopt.chunk > 1 ? "batched" : xs && gopt.chunk > 1 ? "layer_major" : "decode_steps")
-      << "\", \"prefill_chunk_fetches\": " << prefill_chunk_fetches << ", \"prefill_logits_sha256\": \""
+      << "\", \"prefill_chunk_fetches\": " << prefill_chunk_fetches << ", \"optimistic_steps\": " << model.optimistic_steps()
+      << ", \"optimistic_replays\": " << model.optimistic_replays() << ", \"prefill_logits_sha256\": \""
       << prefill_logits_sha << "\", \"prefill_hidden_sha256\": \"" << prefill_hidden_sha << "\""
       << ", \"prefill_s\": " << prefill_s << ", \"decode_ms_per_token_median\": " << dmed
       << ", \"decode_gpu_ms_per_token_median\": " << dgpu << ", \"decode_encode_ms_per_token_median\": " << denc

@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <fstream>
+#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -602,6 +604,50 @@ static void test_tokenizer() {
   CHECK(throws([&] { Tokenizer::from_json(make("{\"type\":\"NFKC\"}", "BPE")); }));
   CHECK(throws([&] { Tokenizer::from_json(make("null", "WordPiece")); }));
   CHECK(throws([&] { resolve_tokenizer_path("Nobody/none@0123;tokenizer.json:sha256:xyz"); }));
+  {  // Qwen4 layout: no <snapshot>/tokenizer.json, the fast tokenizer only in tokenizer-compat/ (sha checked there)
+    namespace fs = std::filesystem;
+    const fs::path hub = fs::temp_directory_path() / ("suc_tok_hub_" + std::to_string(::getpid()));
+    const std::string rev(40, 'a');
+    const fs::path snap = hub / "models--Org--Q4" / "snapshots" / rev;
+    fs::create_directories(snap / "tokenizer-compat");
+    { std::ofstream(snap / "tokenizer-compat" / "tokenizer.json") << "{}"; }
+    const char* old_hub = std::getenv("HF_HUB_CACHE");
+    const std::string saved = old_hub ? old_hub : "";
+    ::setenv("HF_HUB_CACHE", hub.c_str(), 1);
+    const std::string want = (snap / "tokenizer-compat" / "tokenizer.json").string();
+    CHECK(resolve_tokenizer_path("Org/Q4@" + rev) == want);
+    Sha256 hs;
+    hs.update("{}", 2);
+    const auto dg = hs.finish();
+    CHECK(resolve_tokenizer_path("Org/Q4@" + rev + ";tokenizer.json:sha256:" + to_hex(dg.data(), dg.size())) == want);
+    CHECK(throws([&] { resolve_tokenizer_path("Org/Q4@" + rev + ";tokenizer.json:sha256:" + std::string(64, '0')); }));
+    { std::ofstream(snap / "tokenizer.json") << "{ }"; }   // a top-level tokenizer.json wins
+    CHECK(resolve_tokenizer_path("Org/Q4@" + rev) == (snap / "tokenizer.json").string());
+    // Next to the model file: used only when the cache has nothing
+    const fs::path dir = hub / "model";
+    fs::create_directories(dir);
+    const std::string model = (dir / "My_Model.suc1").string(), missing = "Org/None@" + rev;
+    const auto put = [&](const char* n, const char* body) { std::ofstream(dir / n) << body; };
+    put("tokenizer_config.json", "{}");
+    CHECK(sibling_tokenizer(model).empty());
+    CHECK(throws([&] { resolve_tokenizer_path(missing, model); }));
+    put("Base-Name-tokenizer.json", "{}");
+    CHECK(sibling_tokenizer(model) == (dir / "Base-Name-tokenizer.json").string());
+    CHECK(resolve_tokenizer_path(missing, model) == (dir / "Base-Name-tokenizer.json").string());
+    CHECK(resolve_tokenizer_path("Org/Q4@" + rev, model) == (snap / "tokenizer.json").string());
+    CHECK(resolve_tokenizer_path(missing + ";tokenizer.json:sha256:" + to_hex(dg.data(), dg.size()), model) ==
+          (dir / "Base-Name-tokenizer.json").string());
+    CHECK(throws([&] { resolve_tokenizer_path(missing + ";tokenizer.json:sha256:" + std::string(64, '0'), model); }));
+    CHECK(throws([&] { resolve_tokenizer_path(missing + ";other:1", model); }));
+    put("Second-tokenizer.json", "{}");   // ambiguous
+    CHECK(sibling_tokenizer(model).empty());
+    put("my_model-tokenizer.json", "{}");
+    CHECK(sibling_tokenizer(model) == (dir / "my_model-tokenizer.json").string());
+    put("tokenizer.json", "{}");
+    CHECK(sibling_tokenizer(model) == (dir / "tokenizer.json").string());
+    if (old_hub) ::setenv("HF_HUB_CACHE", saved.c_str(), 1); else ::unsetenv("HF_HUB_CACHE");
+    fs::remove_all(hub);
+  }
 }
 
 // Sampler: greedy cases, filters, reproducibility, and empirical frequencies vs the softmax (chi-square-free bound).
@@ -743,7 +789,50 @@ int main() {
   CHECK(suc::service_prefill_chunk("glm5_next", 32768) == 512);
   CHECK(suc::service_prefill_chunk("glm5_next", 32768, 64) == 64);
   CHECK(suc::service_prefill_chunk("qwen4_exp", 32768) == 64);
+  // qwen4_moe (Qwen4-35B-A3B) follows the qwen4_exp policy (not re-measured on the 35B yet)
+  CHECK(suc::prefill_chunk("qwen4_moe", 4096) == 64);
+  CHECK(suc::prefill_chunk("qwen4_moe", 13) == 13);
+  CHECK(suc::prefill_chunk("qwen4_moe", 4096, 1024) == 1024);
+  CHECK(suc::prefill_chunk("qwen4_moe", 4096, 0, true) == 16);
+  CHECK(suc::prefill_chunk("qwen4_moe", 4096, 0, false, true, true) == 64);
+  CHECK(suc::prefill_chunk("qwen4_moe", 4096, 0, true, false) == 1);
+  CHECK(suc::service_prefill_chunk("qwen4_moe", 32768) == 64);
+  CHECK(suc::service_prefill_chunk("qwen4_moe", 1048576, 0, true) == 16);
   CHECK(suc::service_prefill_chunk("glm5_next", 32768, 0, true) == 16);
+  { // per-file qualified chunks (docs/optimization/QWEN4_CHUNK_QUALIFICATION.md): service profiles only
+    const std::string tcq = "c8d02faebcdffe4275b7b3bc5cc5494487c74068c4e4c249e889fef5cadb198b";
+    const std::string side8 = "d1911cc67b3517afa90a1e042a6ba3e153b690715cdabb3fcd70ac3bfa2c1cc3";
+    CHECK(suc::qualified_chunk(tcq, 22240939008ull) == 1024);
+    CHECK(suc::qualified_chunk(side8, 31491241664ull) == 64);
+    CHECK(suc::qualified_chunk(tcq, 22240939009ull) == 0);              // size must match too
+    CHECK(suc::qualified_chunk(std::string(64, '0'), 22240939008ull) == 0);
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, tcq, 22240939008ull) == 1024);
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, tcq, 22240939008ull, 0, false, true, true) == 1024);
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, side8, 31491241664ull) == 64);
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, std::string(64, 'f'), 1000) == 64);   // unknown
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, tcq, 22240939008ull, 64) == 64);        // explicit wins
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, side8, 31491241664ull, 1024) == 1024);
+    CHECK(suc::qualified_chunk("50e844d0fabca6d3cb8ee36927354cb8e305f18b82ab5e4ba9b2c8a93ffe5ae2", 4322202816ull) == 1024);
+    CHECK(suc::qualified_chunk("6781249bec42897309176e9c80f662ecac6369d9139e3f9c300f3a8deb9fbe61", 15931959808ull) == 1024);
+    CHECK(suc::qualified_chunk("b98f8e0d67dd6d61670a94cf75f1101d3b0b665b7ce7a361c3508b6fcb492f94", 16356997824ull) == 1024);
+    CHECK(suc::service_prefill_chunk_for_file("glm5_next", 32768, std::string(64, 'f'), 1000) == 512);   // unknown glm
+    CHECK(suc::qualified_chunk("0e783375bc950ae42f4a9df413f86ca01347d0544c8a05184db61d9dd2212b70", 96317565824ull) == 64);
+    CHECK(suc::service_prefill_chunk_for_file("deepseek_v4", 32768,
+                                              "67c0f61b81851647774ac5f5b32a96830ed618575be302fe690b2ebc48f1eb40",
+                                              96824710272ull) == 1024);
+    CHECK(suc::service_prefill_chunk_for_file("glm5_next", 32768,
+                                              "c0dcad5808c51944cd7b59e3f4506c6a4f45593fe81d36efff7d6922edfd6a3d",
+                                              98999031424ull) == 1024);
+    CHECK(suc::service_prefill_chunk_for_file("deepseek_v4", 32768,
+                                              "8d3dd2360d52646a288d16c242b5853b8cd678cb105953ed170f141444927832",
+                                              96824710464ull) == 1024);
+    CHECK(suc::service_prefill_chunk_for_file("glm5_next", 32768,
+                                              "934d173a6149d333ac65dbba160e80c2b5623263e59fb7b5980b51fc52e173d6",
+                                              98999031680ull) == 1024);
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, tcq, 22240939008ull, 0, true) == 16);   // exact
+    CHECK(suc::service_prefill_chunk_for_file("qwen4_moe", 32768, tcq, 22240939008ull, 0, false, false) == 1);
+    CHECK(suc::service_prefill_chunk_for_file("glm5_next", 32768, std::string(64, 'f'), 1000) == 512);
+  }
   CHECK(suc::service_prefill_chunk("glm5_next", 32768, 0, true, true, true) == 64);
   test_request_params();
   std::printf("%d checks, %d failures\n", g_checks, g_fail);

@@ -129,7 +129,10 @@ final class CommandJob:Identifiable,@unchecked Sendable {
         return read(job,offset:offset)
     }
     func read(_ job:CommandJob,offset:Int?=nil)->String {
-        let value=job.snapshot(offset:offset ?? deliveredOffsets[job.id] ?? 0)
+        var value=job.snapshot(offset:offset ?? deliveredOffsets[job.id] ?? 0)
+        // If the reader fell behind the capture buffer, prefer the actual end (errors)
+        // over an arbitrary middle chunk. Explicit offsets still support inspection.
+        if offset==nil,value.omittedBytes>0 {value=job.snapshot()}
         deliveredOffsets[job.id]=value.nextOffset
         return value.json
     }

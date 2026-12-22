@@ -38,6 +38,8 @@ def main():
     ap.add_argument('--tcq-reuse', action='store_true')
     ap.add_argument('--auto-default', action='store_true', help='Verify automatic candidate dispatch, without a reuse override')
     ap.add_argument('--rows', type=int, help='Explicit smoke subset; never presented as full qualification')
+    ap.add_argument('--expert-budget', help='SSD expert streaming for both binaries (MoE files that do not fit next to '
+                    'other jobs); streamed prefill runs row-exact chunks of 64, so only the paired before/after is comparable')
     a = ap.parse_args()
     model = local_model(a.model)
     run = SOURCE / model.relative_to(SOURCE).parts[0]
@@ -78,6 +80,8 @@ def main():
                 cmd = [str(build/'suc1-generate'), str(model), '--tokens-file', str(prompt),
                        '--steps', '1', '--prefill', 'batch', '--chunk', str(chunk),
                        '--logits-out', str(output), '--json', str(root/'run.json'), '--quiet']
+                if a.expert_budget:
+                    cmd += ['--expert-budget', a.expert_budget]
                 start = time.monotonic()
                 proc = subprocess.run(cmd, env=current_env, capture_output=True, text=True)
                 if proc.returncode:
@@ -91,7 +95,7 @@ def main():
                 score = logit_divergence(r[:, :-1], got[:, :-1], tokens[i:i+1, 1:], return_tokens=True)
                 parts.append((score, len(row)-1))
                 record = json.loads((root/'run.json').read_text())
-                assert record['chunk'] == chunk, (label, record['chunk'], chunk)
+                assert a.expert_budget or record['chunk'] == chunk, (label, record['chunk'], chunk)
                 records.append({'row': i, 'wall_s': time.monotonic()-start, 'run': record})
                 print('REFERENCE_KL', a.model, label, i+1, '/', tokens.shape[0],
                       'mean', score['kl_mean'], flush=True)
@@ -103,7 +107,7 @@ def main():
     name = 'eff_reference_kl_'+('auto_smoke_' if a.auto_default and a.rows else '')+(a.profile+'_' if a.profile else '')+a.model
     fm._write(name, str(model), token_hash,
               {'reference_sha256': manifest['outputs']['ref_logits.safetensors']['sha256'],
-               'reference_manifest': manifest, 'chunk': chunk, 'tcq_reuse': a.tcq_reuse,
+               'reference_manifest': manifest, 'chunk': chunk, 'tcq_reuse': a.tcq_reuse, 'expert_budget': a.expert_budget,
                'sequences': int(tokens.shape[0]), 'sequence_length': int(tokens.shape[1]),
                'smoke_subset': a.rows is not None, 'automatic_default': a.auto_default,
                'precision': 'BF16 logits, canonical float32 divergence; global token p95'},

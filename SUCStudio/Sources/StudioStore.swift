@@ -194,7 +194,7 @@ import UniformTypeIdentifiers
         archive.sessions.insert(s, at: 0); archive.selected = s.id; showArchived = false; scheduleSave()
     }
     func deleteSession(_ s: ChatSession) {
-        guard !mcpJobs.running(s.id), !commandJobs.running(s.id), !compacting.contains(s.id), terminals[s.id]?.running != true, !agentRuns.contains(s.id), !mcpRuns.contains(s.id), !requests.values.contains(where: { $0.session == s.id }) else { error = "Interrompi la generazione di questa sessione prima di eliminarla."; return }
+        guard pendingContextTools[s.id] == nil, !mcpJobs.running(s.id), !commandJobs.running(s.id), !compacting.contains(s.id), terminals[s.id]?.running != true, !agentRuns.contains(s.id), !mcpRuns.contains(s.id), !requests.values.contains(where: { $0.session == s.id }) else { error = "Interrompi la generazione di questa sessione prima di eliminarla."; return }
         let alert = NSAlert(); alert.messageText = L("Eliminare “\(s.title)”?"); alert.informativeText = L("Questa azione elimina la sessione e i suoi messaggi."); alert.addButton(withTitle: L("Elimina")); alert.addButton(withTitle: L("Annulla"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         Task{_ = await invokeHooks("SessionEnd",session:s,extra:["reason":"other"])}
@@ -211,9 +211,13 @@ import UniformTypeIdentifiers
     func selectFile(_ url: URL, model: Bool) {
         let bookmark = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         if model { archive.settings.tokenizerPath = ""; archive.settings.tokenizerBookmark = nil; archive.settings.modelPath = url.path; archive.settings.modelBookmark = bookmark
-            let tok = url.deletingLastPathComponent().appendingPathComponent("tokenizer.json"); if FileManager.default.fileExists(atPath: tok.path) { archive.settings.tokenizerPath = tok.path; archive.settings.tokenizerBookmark = try? tok.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
+            adoptSiblingTokenizer()
         } else { archive.settings.tokenizerPath = url.path; archive.settings.tokenizerBookmark = bookmark }
         scheduleSave()
+    }
+    private func adoptSiblingTokenizer() {
+        guard !archive.settings.modelPath.isEmpty, let tok = TokenizerLocator.sibling(of: URL(fileURLWithPath: archive.settings.modelPath)) else { return }
+        archive.settings.tokenizerPath = tok.path; archive.settings.tokenizerBookmark = try? tok.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
     }
     func loadModel() {
         guard StudioPlatform.localInferenceAvailable else { error = StudioPlatform.localUnavailableMessage; tab = "server"; return }
@@ -224,6 +228,8 @@ import UniformTypeIdentifiers
         }
         archive.settings.modelPath = resolve(archive.settings.modelBookmark, archive.settings.modelPath)
         archive.settings.tokenizerPath = resolve(archive.settings.tokenizerBookmark, archive.settings.tokenizerPath)
+        // Added or moved after the model was selected: look again next to the model before asking the user.
+        if archive.settings.tokenizerPath.isEmpty || !FileManager.default.isReadableFile(atPath: archive.settings.tokenizerPath) { adoptSiblingTokenizer() }
         guard !archive.settings.modelPath.isEmpty && !archive.settings.tokenizerPath.isEmpty else { error = "Seleziona modello SUC1 e tokenizer.json."; tab = "settings"; return }
         guard FileManager.default.isReadableFile(atPath: archive.settings.modelPath), FileManager.default.isReadableFile(atPath: archive.settings.tokenizerPath) else { error = "Modello o tokenizer non accessibile. Seleziona nuovamente il file."; return }
         if modelReady { loadAfterStart = true; engine.send(["command": "unload"]); return }
@@ -271,7 +277,23 @@ import UniformTypeIdentifiers
            sessionTurnBusy(id) || !(archive.sessions.first(where:{$0.id==id})?.queuedMessages ?? []).isEmpty {
             enqueueDraft(id); return
         }
-        guard let s = archive.sessions.first(where: { $0.id == (sessionID ?? archive.selected) }), chatReady, !attachmentLoads.contains(s.id), (toolResult != nil || atBoundary || !agentRuns.contains(s.id)) else { return }
+        guard let s = archive.sessions.first(where: { $0.id == (sessionID ?? archive.selected) }) else { return }
+        guard chatReady else {
+            if let toolResult, isToolResult {
+                // The operation succeeded; only its model continuation is unavailable.
+                // Consume a matching pending copy, never replace a different result.
+                if let pending = pendingContextTools[s.id], pending.isTool, pending.text == toolResult {
+                    preservePendingContextTool(s.id)
+                } else {
+                    mutateSession(s.id) { $0.messages.append(ChatMessage(role: "user", text: toolResult, kind: "tool_result")) }
+                }
+                let reason = L("Risultato dello strumento conservato. Continuazione interrotta: modello non pronto.")
+                finishAgentReport(s.id, reason: reason)
+                completeSubagent(s.id, result: .failure(MCPConnection.failure(reason)))
+            }
+            return
+        }
+        guard (toolResult != nil || !attachmentLoads.contains(s.id)), (toolResult != nil || atBoundary || !agentRuns.contains(s.id)) else { return }
         let followup=toolResult != nil && s.queuePaused != true ? s.queuedMessages?.first:nil
         let steering=atBoundary || followup != nil
         let userTurn=toolResult == nil || !isToolResult || followup != nil
@@ -285,8 +307,9 @@ import UniformTypeIdentifiers
             let a = NSAlert(); a.messageText = L("Modello diverso per questa risposta"); a.informativeText = L("La sessione usava \(previous.model). La nuova risposta userà \(chatModel)."); a.addButton(withTitle: L("Continua")); a.addButton(withTitle: L("Annulla")); guard a.runModal() == .alertFirstButtonReturn else { return }
         }
         let text = toolResult ?? queuedInput?.text ?? s.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Tool results include a small harness header; keep the user-input limit unchanged.
-        let messageLimit = toolResult != nil && isToolResult ? MCPConnection.maxResultBytes + 64 * 1024 : 1_000_000
+        // A valid 4 MiB result can expand sixfold when encoded inside the job JSON.
+        // The model receives a bounded projection; preserve the original in history.
+        let messageLimit = toolResult != nil && isToolResult ? MCPConnection.maxResponseBytes + 64 * 1024 : 1_000_000
         guard text.utf8.count < messageLimit else { error = "Messaggio troppo grande."; return }
         let files = toolResult == nil ? (queuedInput.map{$0.attachments ?? []} ?? s.draftAttachments ?? []) : []
         guard !text.isEmpty || !files.isEmpty else { return }
@@ -325,7 +348,10 @@ import UniformTypeIdentifiers
         if !stops.isEmpty { body["stop"] = Array(stops.prefix(32)) }
         guard let data = try? JSONSerialization.data(withJSONObject: body), data.count < 32 * 1024 * 1024 else {
             error = "Conversazione troppo grande: apri una nuova sessione."
-            if let toolResult {pendingContextTools[s.id]=(toolResult,isToolResult);preservePendingContextTool(s.id);finishAgentReport(s.id,reason:"Contesto insufficiente per il risultato dello strumento.")}
+            if let toolResult {
+                pendingContextTools[s.id]=(toolResult,isToolResult);preservePendingContextTool(s.id);finishAgentReport(s.id,reason:"Contesto insufficiente per il risultato dello strumento.")
+                if isToolResult {completeSubagent(s.id,result:.failure(MCPConnection.failure(L("Contesto insufficiente per il risultato dello strumento."))))}
+            }
             pauseChatQueue(s.id);return
         }
         let response = ChatMessage(implicitThinking:!usesRemote && s.thinking,role: "assistant", text: "", state: "queued", model: chatModel, generation: GenerationSnapshot(temperature: s.temperature, maxTokens: body["max_tokens"] as? Int ?? s.maxTokens, context: usesRemote ? 0 : loadedContext, thinking: s.thinking, systemPrompt: effectivePrompt, sampling: sampling))
@@ -401,7 +427,7 @@ import UniformTypeIdentifiers
         guard let session = archive.selected else { return }
         pauseChatQueue(session)
         if let target=archive.sessions.first(where:{$0.id==session}) {Task{_ = await invokeHooks("Interrupt",session:target)}}
-        compactionTasks[session]?.cancel();compactionClients[session]?.stop();mutateSession(session){$0.compactRequested=nil};if preservePendingContextTool(session) {finishAgentReport(session,reason:"Richiesta interrotta.")}
+        compactionTasks[session]?.cancel();compactionClients[session]?.stop();mutateSession(session){$0.compactRequested=nil};if preservePendingContextTool(session) {finishAgentReport(session,reason:"Richiesta interrotta.");completeSubagent(session,result:.failure(CancellationError()))}
         stopAgent(session)
         for (id, target) in requests where target.session == session { requestHookTasks[id]?.cancel(); if let client = remoteClients[id] { remoteTasks[id]?.cancel(); client.stop() } else { engine.send(["command": "cancel", "id": id]) }; operationJournal.update(id:id,state:"Interruzione richiesta");mutateMessage(target.session, target.message) { $0.state = "cancelling" } }
     }
@@ -569,7 +595,15 @@ import UniformTypeIdentifiers
     }
     func quit(completion: @escaping (Bool) -> Void) {
         if hasWork { let alert = NSAlert(); alert.messageText = L("Interrompere il lavoro e uscire?"); alert.addButton(withTitle: L("Interrompi ed esci")); alert.addButton(withTitle: L("Annulla")); guard alert.runModal() == .alertFirstButtonReturn else { completion(false); return } }
-        quitting = true;mcpJobs.stopAll();commandJobs.stopAll(); for task in compactionTasks.values{task.cancel()};for client in compactionClients.values{client.stop()}; for terminal in terminals.values {terminal.stop()}; schedulingEnabled = false; try? power.set(false); saveTask?.cancel(); for id in Array(agentTasks.keys) { stopAgent(id) }; for task in requestHookTasks.values { task.cancel() }; for task in remoteTasks.values { task.cancel() }; for client in remoteClients.values { client.stop() }; engine.shutdown(); for id in Array(mcpConnections.keys) { disconnectMCP(id) }
+        quitting = true
+        for id in Array(pendingContextTools.keys) {
+            mutateSession(id){$0.compactRequested=nil}
+            if preservePendingContextTool(id) {
+                finishAgentReport(id,reason:L("Richiesta interrotta."))
+                completeSubagent(id,result:.failure(CancellationError()))
+            }
+        }
+        mcpJobs.stopAll();commandJobs.stopAll(); for task in compactionTasks.values{task.cancel()};for client in compactionClients.values{client.stop()}; for terminal in terminals.values {terminal.stop()}; schedulingEnabled = false; try? power.set(false); saveTask?.cancel(); for id in Array(agentTasks.keys) { stopAgent(id) }; for task in requestHookTasks.values { task.cancel() }; for task in remoteTasks.values { task.cancel() }; for client in remoteClients.values { client.stop() }; engine.shutdown(); for id in Array(mcpConnections.keys) { disconnectMCP(id) }
         Task {
             await commandJobs.shutdown()
             for tasks in backgroundHooks.values {for task in tasks.values{task.cancel()}}

@@ -486,3 +486,35 @@ def test_dsv4_chat_prompt_ids(ds4_files):
     r = subprocess.run([str(GENERATE), str(ds4_files["base"]), "--prompt", "x", "--chat", "--tokenizer", str(path),
                         "--print-prompt", "--reasoning-effort", "xhigh"], capture_output=True, text=True)
     assert r.returncode != 0 and "low|high|max" in r.stderr
+
+
+@pytest.mark.parametrize("variant", ["base", "native"])
+def test_streamed_optimistic_decode_bit_identical(ds4_files, variant, tmp_path, monkeypatch):
+    """Optimistic streamed decode on deepseek_v4 (OptimisticDecode, suc/expert_stream.hpp: segments of layers without
+    host syncs, GPU residency check, re-run from the first missed layer with the compressor entry counts rewound) =
+    resident: tokens, logits and streams of every position, with top-k + 1 slots per layer, fixed / auto segments and
+    every streamed layer forced to miss once per step (SUC_STREAM_FORCE_MISS=1); 52 positions cover compressor emits
+    and indexer selections in re-run layers. Unset = this graph's default (off until measured)."""
+    path = ds4_files[variant]
+    steps = 48   # auto: 16 plain warm-up calls, then the ABBA round (24 calls, 12 optimistic)
+    a, _, _ = _cpp(path, tmp_path, "--logits-out", str(tmp_path / "a.npy"), "--hidden-out", str(tmp_path / "ha.npy"),
+                   steps=steps)
+    _, rec, _ = _cpp(path, tmp_path, "--expert-budget", str(1 << 34), steps=2)
+    st = rec["expert_streaming"]
+    budget = str(st["layers"] * 3 * st["slot_bytes_max"])
+    for seg, force in (("1", "0"), ("3", "0"), ("auto", "0"), ("3", "1"), ("1", "1")):
+        monkeypatch.setenv("SUC_STREAM_OPTIMISTIC", seg)
+        monkeypatch.setenv("SUC_STREAM_FORCE_MISS", force)
+        b, rec, _ = _cpp(path, tmp_path, "--logits-out", str(tmp_path / "b.npy"), "--hidden-out",
+                         str(tmp_path / "hb.npy"), "--expert-budget", budget, steps=steps)
+        assert a == b, (seg, force)
+        assert np.array_equal(np.load(tmp_path / "a.npy"), np.load(tmp_path / "b.npy")), (seg, force)
+        assert np.array_equal(np.load(tmp_path / "ha.npy"), np.load(tmp_path / "hb.npy")), (seg, force)
+        assert rec["optimistic_steps"] >= (12 if seg == "auto" else steps - 1), (seg, force, rec["optimistic_steps"])
+        assert rec["optimistic_replays"] > 0 and rec["expert_streaming"]["misses"] > 0, (seg, force)
+        if force == "1":
+            assert rec["optimistic_replays"] >= rec["optimistic_steps"], (seg, force)
+    monkeypatch.delenv("SUC_STREAM_OPTIMISTIC", raising=False)
+    monkeypatch.delenv("SUC_STREAM_FORCE_MISS", raising=False)
+    b, rec, _ = _cpp(path, tmp_path, "--expert-budget", budget, steps=steps)
+    assert b == a and rec["optimistic_steps"] == 0   # default off for this graph

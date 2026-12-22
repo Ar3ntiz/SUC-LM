@@ -1,0 +1,27 @@
+# Fixed held-out qualification (docs/optimization/CHUNK_QUALIFICATION_ALL_MODELS_GATE.md); do not tune on these answers.
+# Same protocol as eval_chunk_qual_qwen4_*.yaml / eval_efficiency_q38_chunks.yaml: suite_hard20, greedy, paired service
+# default chunk (64) vs 1024 on the same frozen binary and file, experts resident. File: L2 scales-trained DS4 tcq
+# (tcq-scales-ds4-glm, final _rw file, footer digest 8d3dd236…44927832, 96 824 710 464 bytes); gate addendum of 2026-12-20.
+name: eval_chunk_qual_ds4_flash_tcq_scales
+seed: 12345
+output_dir: experiments/results
+model:
+  id: deepseek-ai/DeepSeek-V4-Flash-0731
+  revision: 7872f01b1d1fe23eabc4c98b48bffcef5a386062
+  role: target
+suite: experiments/eval/suite_hard20.json
+systems:
+  - name: chunk64_reference
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM-tcqs2/experiments/artifacts/tcqs/DeepSeek-V4-Flash_tcq_scales_rw.suc1
+    cpp_build: ~/suc-local/cpp-build-eam-qual
+    cpp_args: ["--chunk", "64"]
+  - name: chunk1024_candidate
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM-tcqs2/experiments/artifacts/tcqs/DeepSeek-V4-Flash_tcq_scales_rw.suc1
+    cpp_build: ~/suc-local/cpp-build-eam-qual
+    cpp_args: ["--chunk", "1024"]
+reference: chunk64_reference
+think_reply_reserve: 256
+teacher_forced_positions: 0
+compare_to: null

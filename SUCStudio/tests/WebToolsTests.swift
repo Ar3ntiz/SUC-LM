@@ -29,8 +29,8 @@ import WebKit
  static func wait(line:Int=#line,_ condition:@MainActor () -> Bool) async throws { for _ in 0..<1500 { if await condition() {return};try await Task.sleep(nanoseconds:10_000_000) };preconditionFailure("Timed out waiting (line \(line))") }
  @MainActor static func main() async throws {
   _ = NSApplication.shared;NSApp.setActivationPolicy(.accessory)
-  // 9. Scripts byte-identical to ds4 (hashes from docs/WEB_TOOLS_SPEC_IT.md §4).
-  let hashes=[WebTools.probeScript:"e778d2b1990fd0e7999bf6ffb4d40a816f6505ddfac4ff030c58d07025e3c517",WebTools.consentScript:"8ce0075fd425c8b196855ad0401f5be2b99a3137ef864481e09d305c21cec784",WebTools.searchScript:"49d9c714fcad6f1475f4c4fcaa0407b7a98fe3466780c4f38024743aa2fbc67f",WebTools.pageScript:"f35e3203f1c8b756e5b754a6b952f8b3cbc3b6f3836134b44a102fabee8138f2",WebTools.scrollScript:"72f5ad19920fa0a4476743d911a1e2939b0fdd8b7fcf2a5a94c0ed7d91e791c2"]
+  // 9. Readiness and extraction scripts retain the ds4 hashes. Consent has a scoped local implementation.
+  let hashes=[WebTools.probeScript:"e778d2b1990fd0e7999bf6ffb4d40a816f6505ddfac4ff030c58d07025e3c517",WebTools.consentScript:"03e678eec7f22e379f0438e6d1a3156390817c93c06336b8748c64f2320937de",WebTools.searchScript:"49d9c714fcad6f1475f4c4fcaa0407b7a98fe3466780c4f38024743aa2fbc67f",WebTools.pageScript:"f35e3203f1c8b756e5b754a6b952f8b3cbc3b6f3836134b44a102fabee8138f2",WebTools.scrollScript:"72f5ad19920fa0a4476743d911a1e2939b0fdd8b7fcf2a5a94c0ed7d91e791c2"]
   precondition(hashes.count==5)
   for (script,hash) in hashes { precondition(SHA256.hash(data:Data(script.utf8)).map{String(format:"%02x",$0)}.joined()==hash,"Script hash mismatch") }
   // Pure helpers: ds4 URL encoding, result formats, 8 KiB byte limit on a UTF-8 boundary.
@@ -97,9 +97,11 @@ import WebKit
   let (longPath,longMarkdown)=try stored(long);let lines=longMarkdown.components(separatedBy:"\n")
   precondition(lines.count>100 && longMarkdown.utf8.count>8192 && longMarkdown.contains("Line 149: ") && longPath != shortPath)
   precondition(long=="visit_page url=\(base)/long\noutput_path=\(longPath) (\(longMarkdown.utf8.count) bytes, \(lines.count) lines)\n<head -100 \(longPath)>\n"+lines[0..<100].joined(separator:"\n")+"\n</head>\nUsa read_file con path=\(longPath) per leggere il resto del Markdown.\n")
-  // 2. Consent button clicked, pause, new wait: the extraction sees the new content.
-  logs=[];let consent=try await run("visit_page","url",base+"/consent");let (_,consentMarkdown)=try stored(consent)
-  precondition(logs.contains("clicked Accetta tutto") && consentMarkdown.contains("Contenuto dopo il consenso") && !consentMarkdown.contains("Prima di continuare"),"Consent: \(logs) \(consentMarkdown)")
+  // 2. Consent belongs to search. The extraction sees the new content after the click and wait.
+  logs=[];browser.searchEndpoint=base+"/consent?q="
+  let consent=try await run("web_search","query","fixture")
+  precondition(logs.contains("clicked Accetta tutto") && consent.contains("Contenuto dopo il consenso") && !consent.contains("Prima di continuare"),"Consent: \(logs) \(consent)")
+  browser.searchEndpoint=base+"/results?q="
   // 3. Lazy loading on scroll: the shim counts the addEventListener handler, scrolling loads blocks.
   // 1.4.5_Final: in the hidden window the page stays "visible" for WebKit: timers and rAF are not throttled while ds4's scroll runs.
   logs=[];phaseTimes=[];var sample:TimerSample?
@@ -157,27 +159,28 @@ import WebKit
   }
   let disabled=store("automatic");disabled.mutateSelected{$0.allowWeb=false}
   await expectError(WebTools.disabledMessage){try await disabled.runWebTool(WorkspaceAction(name:"visit_page",arguments:["url":base+"/short"]),session:disabled.selected!,root:root)}
-  let denied=store("automatic");let deniedBrowser=WebBrowser{WKWebsiteDataStore.nonPersistent()};denied.webBrowser=deniedBrowser
+  let denied=store("manual");let deniedBrowser=WebBrowser{WKWebsiteDataStore.nonPersistent()};denied.webBrowser=deniedBrowser
   let deniedRun=Task{try await denied.runWebTool(WorkspaceAction(name:"visit_page",arguments:["url":base+"/short"]),session:denied.selected!,root:root)}
   try await wait{!denied.approvals.isEmpty};precondition(denied.approvals[0].action.name=="avvio_browser" && denied.approvals[0].action.arguments["richiesta"]==WebTools.startPrompt)
   denied.resolveApproval(denied.approvals[0].id,allowed:false)
   await expectError("Tool error: visit_page failed: avvio del browser non consentito"){try await deniedRun.value}
   precondition(!deniedBrowser.hasWindow && !denied.webBrowserAllowed)
   let routine=store("automatic");routine.webBrowser=WebBrowser{WKWebsiteDataStore.nonPersistent()};routine.activeRoutines[UUID()]=routine.selected!.id
-  await expectError("l’avvio del browser richiede approvazione interattiva"){try await routine.runWebTool(WorkspaceAction(name:"web_search",arguments:["query":"x"]),session:routine.selected!,root:root)}
-  precondition(routine.approvals.isEmpty && routine.webBrowser?.hasWindow==false)
+  let routineResult=try await routine.runWebTool(WorkspaceAction(name:"visit_page",arguments:["url":base+"/short"]),session:routine.selected!,root:root)
+  precondition(routineResult.contains("<markdown>") && routine.approvals.isEmpty && routine.webBrowserAllowed && routine.webBrowser?.hasWindow==true)
+  routine.webBrowser?.shutdown()
   let manual=store("manual");let manualID=manual.selected!.id
   let request=ChatMessage(role:"assistant",text:"{\"suc_action\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"swift\"}}}")
   manual.mutateSelected{$0.messages.append(request)};manual.handleAgentResponse(sessionID:manualID,messageID:request.id)
   try await wait{!manual.approvals.isEmpty};precondition(manual.approvals[0].action.name=="web_search" && manual.operationJournal.entries.last?.title=="Ricerca Google: swift")
   manual.resolveApproval(manual.approvals[0].id,allowed:false);await manual.agentTasks[manualID]?.value
   precondition(manual.selected!.actions?.last?.state=="denied" && manual.webBrowser==nil)
-  // Full agent path with the dedicated persistent data store: start confirmation once, window reopened without asking, data removal.
+  // Automatic approval already authorizes browser startup; preserve manual denial above, window reopen and data removal.
   let agent=store("automatic");let agentID=agent.selected!.id
   let visit=ChatMessage(role:"assistant",text:"{\"suc_action\":{\"name\":\"visit_page\",\"arguments\":{\"url\":\"\(base)/short\"}}}")
   agent.mutateSelected{$0.messages.append(visit)};agent.handleAgentResponse(sessionID:agentID,messageID:visit.id)
-  try await wait{!agent.approvals.isEmpty};precondition(agent.approvals[0].action.name=="avvio_browser")
-  agent.resolveApproval(agent.approvals[0].id,allowed:true);await agent.agentTasks[agentID]?.value
+  await agent.agentTasks[agentID]?.value
+  precondition(agent.approvals.isEmpty)
   let record=agent.archive.sessions.first{$0.id==agentID}!.actions!.last!
   precondition(record.state=="completed" && record.result.contains("<markdown>\n# Short page") && agent.webBrowserAllowed && agent.webBrowser?.hasWindow==true,"Agent record: \(record.state) \(record.result)")
   precondition(agent.operationJournal.entries.contains{$0.title=="Apertura pagina: \(base)/short" && $0.state=="Completata"})
@@ -195,7 +198,7 @@ import WebKit
   let plain=bare(nil);let plainID=plain.selected!.id;var seen:[ActionApproval]=[]
   precondition(plain.selected!.workspacePath==nil && plain.selected!.agentEnabled != true)
   let searchRequest=ChatMessage(role:"assistant",text:"```json\n{\"suc_action\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"fixture query\"}}}\n```")
-  precondition(!searchRequest.visibleInChat(agent:false,web:true) && searchRequest.visibleInChat(agent:false,web:false))
+  precondition(!searchRequest.visibleInChat(agent:false,web:true) && !searchRequest.visibleInChat(agent:false,web:false))
   plain.mutateSelected{$0.messages.append(searchRequest)};plain.handleAgentResponse(sessionID:plainID,messageID:searchRequest.id)
   try await wait{!plain.approvals.isEmpty};try await approveAll(plain,plainID,&seen)
   precondition(seen.map{$0.action.name}==["web_search","avvio_browser"] && seen[0].directory=="Nessuna directory di lavoro","Approvals: \(seen.map{$0.action.name})")
@@ -215,10 +218,13 @@ import WebKit
   let visitFile=try String(contentsOfFile:visitPath,encoding:.utf8)
   precondition(visitFile.contains("Line 149: ") && !FileManager.default.fileExists(atPath:root.appendingPathComponent(".suc-web").path+"/"+URL(fileURLWithPath:visitPath).lastPathComponent))
   plain.webBrowser?.shutdown()
-  // Web disabled without the agent: the request is ignored like any other text.
+  // Disabled web never executes; the current harness records a visible rejection notice and hides wire JSON.
   let blocked=bare("automatic");blocked.mutateSelected{$0.allowWeb=false};let blockedRequest=ChatMessage(role:"assistant",text:"{\"suc_action\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"x\"}}}")
   blocked.mutateSelected{$0.messages.append(blockedRequest)};blocked.handleAgentResponse(sessionID:blocked.selected!.id,messageID:blockedRequest.id)
-  precondition(blocked.agentTasks.isEmpty && blocked.approvals.isEmpty && blocked.selected!.actions==nil && blocked.selected!.messages.last?.kind==nil)
+  precondition(blocked.agentTasks.isEmpty && blocked.approvals.isEmpty && blocked.selected!.actions==nil)
+  precondition(blocked.selected!.messages.first{$0.id==blockedRequest.id}?.kind=="tool_call")
+  precondition(blocked.selected!.messages.contains{$0.kind=="action_notice" && $0.text.contains("Strumento non abilitato")})
+  precondition(!blocked.webBrowserAllowed && blocked.webBrowser?.hasWindow==false)
   let storeID=agent.archive.settings.webDataStoreID;precondition(storeID != nil)
   agent.webBrowser?.window?.close();precondition(agent.webBrowser?.hasWindow==false)
   let again=try await agent.runWebTool(WorkspaceAction(name:"visit_page",arguments:["url":base+"/short"]),session:agent.selected!,root:root)

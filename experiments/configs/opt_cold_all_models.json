@@ -1,0 +1,194 @@
+[
+ {
+  "name": "opt_all_q30b_x4G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "4G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_q30b_x4G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "4G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q30b_x4G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "4G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q30b_x4G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "4G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_q30b_x8G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "8G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_q30b_x8G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "8G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q30b_x8G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "8G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q30b_x8G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3_30b_a3b_final/container/Qwen3_30b_a3b_final/Qwen3-30B-A3B.suc1",
+  "budget": "8G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_q38fn_x24G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "24G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_q38fn_x24G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "24G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q38fn_x24G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "24G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q38fn_x24G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "24G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_q38fn_x48G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "48G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_q38fn_x48G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "48G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q38fn_x48G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "48G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_q38fn_x48G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_flash_next_side8/container/qwen3.8_flash_next_side8/qwen3.8_flash_next_side8.suc1",
+  "budget": "48G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_ds4tcq_x24G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_ds4tcq_x24G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_ds4tcq_x24G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_ds4tcq_x24G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_ds4tcq_x48G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_ds4tcq_x48G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_ds4tcq_x48G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_ds4tcq_x48G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_deepseek_v4_flash_tcq/container/DeepSeek-V4-Flash_tcq/DeepSeek-V4-Flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_glmtcq_x24G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_glmtcq_x24G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_glmtcq_x24G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_glmtcq_x24G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "24G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_glmtcq_x48G_plain_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "plain"
+ },
+ {
+  "name": "opt_all_glmtcq_x48G_auto_r1",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_glmtcq_x48G_auto_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "auto"
+ },
+ {
+  "name": "opt_all_glmtcq_x48G_plain_r2",
+  "file": "/Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_glm5.3_flash_tcq/container/glm5.3_flash_tcq/glm5.3_flash_tcq.suc1",
+  "budget": "48G",
+  "mode": "plain"
+ }
+]

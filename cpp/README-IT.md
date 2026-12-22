@@ -10,11 +10,11 @@ da SSD e un server compatibile con OpenAI. Nessuna dipendenza oltre all'SDK di m
 |---|---|---|
 | `qwen3`, `qwen3_moe` | Qwen3-0.6B / 8B / 30B-A3B | milestone 3–4 |
 | `qwen3_5` (denso sul grafo `qwen4_exp`) | Qwen3.8-27B | Gated DeltaNet + gated attention |
-| `qwen4_exp` | Qwen3.8-Flash-Next | milestone 5; hyper-connection, QSA, tabelle n-gram PLE |
+| `qwen4_exp`, `qwen4_moe` | Qwen3.8-Flash-Next, Qwen4-35B-A3B | milestone 5; hyper-connection, QSA, tabelle n-gram PLE |
 | `deepseek_v4` | DeepSeek-V4-Flash | milestone 6; CSA / HCA, expert stack MXFP4 nativi e misti |
 | `glm5_next` | GLM-5.3-Flash | milestone 7; mHC, KDA, MLA + DSA |
 
-Tutti i codec del formato sono decodificati (suc1-decode: raw, bf16, affine, scalar, vq, additive, tcq, MXFP4 nativo); i
+Tutti i codec del formato sono decodificati (suc1-decode: raw, bf16, affine, scalar, vq, additive, tcq, lrb, MXFP4 nativo); i
 grafi dei modelli li eseguono tutti tranne `scalar`. I passi di decode
 sono bit-identici al runtime Python dello stesso file (hidden state e logit); il prefill veloce in batch non lo è
 (KL misurata 0.0006–0.03, docs/compression_report-IT.md §1c).
@@ -127,7 +127,7 @@ l'autotuning implicitamente; `tests/unit/test_autotune.py` copre il tuner.
 - `suc1-decode FILE (--all | --tensor NAME ...) [--out DIR] [--format npy|raw] [--digest] [--threads N]`:
   decodifica in `.npy` float32 (o `.f32` raw). `--digest` stampa lo SHA-256 di ciascun buffer decodificato, il che
   permette il confronto senza scrivere gigabyte. Il risultato non dipende mai da `--threads`. Ogni rappresentazione
-  SUC1 viene decodificata (raw, bf16, affine, scalar, vq, additive, tcq, `mxfp4` nativo: E2M1 con il nibble basso per primo,
+  SUC1 viene decodificata (raw, bf16, affine, scalar, vq, additive, tcq, lrb, `mxfp4` nativo: E2M1 con il nibble basso per primo,
   scale di gruppo E8M0, codice 8 = +0, scala 255 rifiutata), bit-esatta con `SucModel.decode_tensor`
   (tests/unit/test_cpp_decoder.py); la tabella delle capacità dei codec è `suc/capabilities.py`.
 - `suc1-server`: i campi numerici delle richieste sono validati prima di qualsiasi conversione con restringimento (HTTP 400 con il nome del campo;
@@ -617,6 +617,7 @@ rileva se sono obsolete) prendono `\p{L}` / `\p{N}` / `\s` dal motore regex di H
 di Python differisce su 4,924 lettere e 80 numeri) e NFC da `unicodedata` meno i 109 caratteri che i dati NFC più vecchi di HF
 non normalizzano. La libreria non ha chat template (il `--chat` dello strumento genera il template Qwen3
 a turno singolo); l'input UTF-8 non valido viene rifiutato.
+Se la ricerca in cache non riesce, gli strumenti usano il tokenizer accanto al file `.suc1`: `tokenizer.json`, `<nome modello>-tokenizer.json` o l'unico `*tokenizer*.json` della cartella (sha256 verificato quando presente).
 
 `suc1-generate --prompt "text" | --prompt-file F [--tokenizer tokenizer.json] [--text]`: codifica il prompt, stampa
 `prompt: ids`, `generated: ids` e `text: <decoded generation>` (l'ultimo output, può occupare più righe). `--chat [--system
@@ -1316,6 +1317,34 @@ glm5_next). Strumenti: `suc1-linear --rows-exact`, `suc1-moe --stack P --mixed r
 Limiti: i kernel accettano V in {1, 2}, T multiplo di 128 che divide in, kv <= L <= 24 (i codici di calcolo SUC1; `hyb` non è
 una rappresentazione SUC1). Nessun tuning per dispositivo (costanti di lancio fisse dei kernel Python). Velocità: le righe tcq di DeepSeek / GLM della
 tabella in alto.
+
+## Tensori low-rank binary (lrb)
+
+Rappresentazione SUC1 `lrb` (docs/format.md §5.6, bit 3 di `global_flags`; Python: `suc.kernels.lrb_matmul.LrbLinear` /
+`LrbSwitchLinear`): Ŵ = Σ_p diag(h_p) S_U,p diag(l_p) S_Vt,p diag(g_p) con P = 1 o 2 percorsi di rango r, parole di
+segni u32, vettori di scala f16. I file senza tensori lrb restano invariati (format_version 1).
+
+- **Kernel**: `gen_suc_kernels.py` emette `lrb_matmul._HEADER` e i corpi a due stadi alla lettera come
+  `suc_lrb_{vec,tg,mma,mma2}`, dietro `_SWITCH_PROLOGUE` come `suc_lrb_switch_*` e dietro un prologo a tabella di offset
+  solo C++ come `suc_lrb_switch_*_tab` (tabella per stadio di parole di segni / vettore di scala / vettore post), più il
+  kernel di decode a lancio unico `suc_lrb_rec` (`_REC_ROWS` + `_REC_SRC`).
+- **Decoder di riferimento** (`src/decode.cpp`): ogni elemento accumulato in double su percorsi e rango, arrotondato una
+  volta a float32 (come `SucModel.decode_tensor`, con un altro ordine di somma: al più un ulp float32 di distanza).
+- **`metal::Linear`**: i cinque array sono letti sul posto; dispatch = `lrb_matmul_metal(path="auto")`: `rec` per una
+  riga a 16 bit quando entra (1 threadgroup per out <= 4096 e P·RP·in <= 12,6 M bit di segno, 2 per out maggiori fino a
+  7 M), `mma2` (x a 16 bit, t in half) / `mma` (x float32) da `mma_min_batch` lrb tarato (default 32) righe, altrimenti
+  `tg` a blocchi di 8 righe (righe per simdgroup da `vec_rows` lrb tarato, con le regole di parità di Python). t sta in
+  `Workspace::y32`. Uno stadio, mai fuso; `encode_rows_exact` esegue una riga alla volta (il piano del decode). Una
+  rotazione d'ingresso (`rotate_in`: LrbLinear ruota in float32 ed esegue i kernel float32) è rifiutata al caricamento.
+- **Stack di expert**: `SwitchLinear` su stack lrb uniformi, sempre a tabella di offset (expert sul posto), ogni riga
+  instradata è un tile a sé su `tg` (= `LrbSwitchLinear`, tile = 1: i tile del prefill in batch riordinano solo le
+  righe); niente streaming, niente stack a codec misti.
+- **Grafi**: qwen3 / qwen3_moe, qwen4_exp / qwen4_moe / qwen3_5, deepseek_v4 e glm5_next accettano proiezioni lrb.
+
+Test: `tests/unit/test_cpp_lrb.py` (round trip SUC1, decoder, Linear contro il riferimento CPU e bit-esatto contro
+LrbLinear in f32 / f16 / bf16 su rec / tg / mma2 / mma e path forzati, batch row-exact, stack in ogni layout e tiling,
+grafi qwen3 e qwen3_moe in teacher forcing contro Python, prefill in batch entro l'arrotondamento), `suc-metal-tests`
+(lookup di tuning). Verifica su file reale: `scripts/make_lrb_suc1.py` + `scripts/cpp_python_parity.py`.
 
 ## suc1-server: server HTTP compatibile con OpenAI
 

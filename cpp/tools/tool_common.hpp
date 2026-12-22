@@ -53,6 +53,7 @@ struct RuntimeFlags {
   int sdpa_2pass = -1;
   std::size_t chunk = 64;
   bool chunk_given = false;
+  bool expert_cold_start = false;   // suc1-generate: empty the expert slots after the warm-up (timed prefill reads them)
   bool history_prefill = false; // opt-in until numerical qualification; service-only scheduling
   uint64_t max_view_bytes = 0;   // --max-view-bytes: cap the GPU views of the mapped file (0 = maxBufferLength; tests)
   metal::ExpertStreamOptions xo;
@@ -128,6 +129,7 @@ bool parse_runtime_flag(const std::string& a, Next&& next, RuntimeFlags& r) {
   else if (a == "--expert-io-threads") r.xo.io_threads = unsigned(std::stoul(next()));
   else if (a == "--expert-pin-fraction") r.xo.pin_fraction = std::stod(next());
   else if (a == "--expert-prefetch") r.xo.prefetch = true;
+  else if (a == "--expert-cold-start") r.expert_cold_start = true;
   else if (a == "--expert-cached-io") r.xo.nocache = false;
   else if (a == "--mixed-experts") {
     const std::string v = next();
@@ -139,7 +141,7 @@ bool parse_runtime_flag(const std::string& a, Next&& next, RuntimeFlags& r) {
 }
 
 inline bool valid_effort(const std::string& e) {
-  return e == "xhigh" || e == "medium" || e == "low" || e == "high" || e == "max";
+  return e == "xhigh" || e == "medium" || e == "low" || e == "high" || e == "max" || e == "off";   // off: qwen4_moe
 }
 
 struct ChatMessage {
@@ -180,11 +182,43 @@ inline std::string chat_prompt_text(const Json& arch, const std::vector<ChatMess
   }
   if (turns.empty() || turns.back().role != "user") throw std::invalid_argument("the last chat message must be a user turn");
 
+  if (const Json* mt = arch.find("model_type"); mt && mt->is_string() && mt->as_string() == "qwen4_moe") {
+    // Qwen4 (Qwen/Qwen4-35B-A3B encoding_qwen4.py Qwen4ChatEncoder.encode, no tools, text contents): the first message
+    // is the system turn "Reasoning effort is set to <effort>." (xhigh | high | low | off; default high, --no-think =
+    // off: THINKING_MAPPING with enable_thinking True / False — this API has no "None", so think + "off" = off), then
+    // every message in order (system / developer turns separately, contents verbatim), earlier assistant turns as
+    // "<think>" + stripped reasoning + "</think>" + stripped answer (preserve_thinking = true: the reasoning of a
+    // "<think>...</think>" prefix is kept), and the generation prompt "<|im_start|>assistant\n<think>" (+ "</think>"
+    // when off). The encoder tokenizes message text with allow_special = false; a flat prompt cannot express that, so
+    // control-token strings inside message text are tokenized as control tokens here (as the compat Jinja template).
+    if (effort.empty()) effort = think ? "high" : "off";
+    if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off")
+      throw std::invalid_argument("--reasoning-effort " + effort + ": qwen4_moe takes xhigh|high|low|off");
+    if (!think && effort != "off")
+      throw std::invalid_argument("--reasoning-effort " + effort + " conflicts with --no-think (qwen4_moe: off)");
+    std::string t = "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n";
+    for (const ChatMessage& m : msgs) {
+      if (m.role == "system" || m.role == "developer" || m.role == "user") {
+        t += "<|im_start|>" + std::string(m.role == "user" ? "user" : "system") + "\n" + m.content + "<|im_end|>\n";
+      } else {
+        std::string c = m.content, r;
+        if (const auto e = c.find("</think>"); e != std::string::npos) {
+          r = c.substr(0, e);
+          if (const auto b = r.rfind("<think>"); b != std::string::npos) r = r.substr(b + 7);
+          c = c.substr(e + 8);
+        }
+        t += "<|im_start|>assistant\n<think>" + trim(r) + "</think>" + trim(c) + "<|im_end|>\n";
+      }
+    }
+    t += "<|im_start|>assistant\n<think>";
+    if (effort == "off") t += "</think>";
+    return t;
+  }
   if (metal::Qwen4Config::is_qwen4(arch)) {
     // Qwen3.8-Flash-Next chat_template.jinja (no tools): with thinking a system turn carries the reasoning-effort
     // instructions (xhigh / low; medium has none), contents are trimmed, the generation prompt opens <think>
     if (effort.empty()) effort = "xhigh";
-    if (effort == "high" || effort == "max")
+    if (effort == "high" || effort == "max" || effort == "off")
       throw std::invalid_argument("--reasoning-effort " + effort + ": qwen4_exp takes xhigh|medium|low");
     std::string reasoning;
     if (think && effort == "xhigh")

@@ -11,3 +11,5 @@ xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$OUT/swift-c
 "$OUT/workspace-tests" "$OUT/studio-command-test"
 xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$OUT/swift-cache" "${CORE[@]}" "$ROOT/tests/AutomationTests.swift" -o "$OUT/automation-tests"
 "$OUT/automation-tests" "$OUT/studio-command-test"
+xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$OUT/swift-cache" "${CORE[@]}" "$ROOT/tests/WebConsentScopeTests.swift" -o "$OUT/web-consent-scope-tests"
+/usr/bin/python3 "$ROOT/tests/web_consent_scope_driver.py" "$OUT/web-consent-scope-tests" "$ROOT/tests/web_consent_scope_fixture.py"

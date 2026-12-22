@@ -27,7 +27,8 @@ _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model"
 BlockHook = Callable[[int, nn.Module], None]
 
 # model families implemented in SUC itself (mlx-lm has no module for them): model_type -> module
-LOCAL_MODELS = {"qwen4_exp": "suc.models.mlx_qwen4_exp", "qwen3_5": "suc.models.mlx_qwen3_5",
+LOCAL_MODELS = {"qwen4_exp": "suc.models.mlx_qwen4_exp", "qwen4_moe": "suc.models.mlx_qwen4_exp",
+                "qwen3_5": "suc.models.mlx_qwen3_5",
                 "deepseek_v4": "suc.models.mlx_deepseek_v4",
                 "glm5_next": "suc.models.mlx_glm5_next"}
 
@@ -57,9 +58,21 @@ def load_lazy(model_dir: str | Path) -> tuple[nn.Module, object]:
     if hasattr(model, "attach_checkpoint"):
         model.attach_checkpoint(path)
     tokenizer = None
-    if any((path / f).exists() for f in _TOKENIZER_FILES):
-        tokenizer = load_tokenizer(path, eos_token_ids=config.get("eos_token_id"))
+    tok_dir = tokenizer_dir(path)
+    if tok_dir is not None:
+        tokenizer = load_tokenizer(tok_dir, eos_token_ids=config.get("eos_token_id"))
     return model, tokenizer
+
+
+def tokenizer_dir(path: str | Path) -> Path | None:
+    """Directory of the HF fast tokenizer of a checkpoint, or None. Qwen4 (qwen4_moe) ships its reference tokenizer
+    as remote code over tiktoken (`tokenizer_config.json` -> `Qwen4Tokenizer`, no `tokenizer.json`) plus the same BPE
+    vocabulary as a fast tokenizer in `tokenizer-compat/` (docs/arch/qwen4_moe.md §4): use that one."""
+    path = Path(path)
+    compat = path / "tokenizer-compat"
+    if not (path / "tokenizer.json").exists() and (compat / "tokenizer.json").exists():
+        return compat
+    return path if any((path / f).exists() for f in _TOKENIZER_FILES) else None
 
 
 def model_blocks(model: nn.Module) -> list[nn.Module]:
@@ -94,6 +107,89 @@ def head(model: nn.Module, h: mx.array) -> mx.array:
 def _release(block: nn.Module) -> None:
     """Replace every parameter of ``block`` by an empty array so its buffers can be freed."""
     block.update(tree_map(lambda p: mx.array([], dtype=p.dtype), block.parameters()))
+
+
+class _EvalInput(nn.Module):
+    """Wraps a block's feed-forward (``block.mlp``) so its input is evaluated first: the attention part and the
+    MoE part of a block then run in separate Metal command buffers (BlockwiseForward, inference only)."""
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def __call__(self, x, *args, **kw):
+        mx.eval(x)
+        out = self.inner(x, *args, **kw)
+        mx.eval(out)
+        return out
+
+
+def is_gpu_timeout(err: BaseException) -> bool:
+    """A Metal command buffer killed by the macOS GPU watchdog (``kIOGPUCommandBufferCallbackErrorTimeout`` /
+    "Impacting Interactivity")."""
+    msg = str(err)
+    return isinstance(err, RuntimeError) and ("Command buffer execution failed" in msg or "GPU Timeout" in msg
+                                              or "Impacting Interactivity" in msg)
+
+
+class BlockwiseForward:
+    """Callable (B, T) ids -> logits of a RESIDENT model, run block by block with an mx.eval after each block (same
+    embed / mask / head convention as stream_blocks). Keeps every Metal command buffer to part of one block: a
+    whole-model lazy graph of a 35B MoE (with cold, lazily loaded weights) tripped the macOS GPU watchdog in
+    evaluation.
+
+    Within a block the attention and the feed-forward are evaluated separately (``split_mlp``), at most ``max_rows``
+    rows go through a block at once, and a GPU-timeout RuntimeError is retried ONCE per call with half the rows
+    (logged; the halved row count is kept for later calls). Rows are independent sequences, so the logits do not
+    depend on the row split; the token dimension is never split (causal attention over the whole row)."""
+
+    def __init__(self, model: nn.Module, *, max_rows: int | None = None, split_mlp: bool = True,
+                 log: Callable[[str], None] | None = None) -> None:
+        self.model = model
+        self.blocks = model_blocks(model)
+        self.max_rows = max_rows
+        self.split_mlp = split_mlp
+        self.log = log or (lambda m: print(m, flush=True))
+        self.retries = 0
+
+    def _rows(self, tokens: mx.array) -> mx.array:
+        h = embed(self.model, tokens)
+        mx.eval(h)
+        mask = create_attention_mask(h, None)
+        for block in self.blocks:
+            wrapped = self.split_mlp and isinstance(getattr(block, "mlp", None), nn.Module)
+            if wrapped:
+                inner = block.mlp
+                block.mlp = _EvalInput(inner)
+            try:
+                h = block(h, mask)
+                mx.eval(h)
+            finally:
+                if wrapped:
+                    block.mlp = inner
+        lg = head(self.model, h)
+        mx.eval(lg)
+        return lg
+
+    def _run(self, tokens: mx.array, rows: int) -> mx.array:
+        if tokens.shape[0] <= rows:
+            return self._rows(tokens)
+        return mx.concatenate([self._rows(tokens[s:s + rows]) for s in range(0, tokens.shape[0], rows)], axis=0)
+
+    def __call__(self, tokens: mx.array) -> mx.array:
+        rows = min(self.max_rows or tokens.shape[0], tokens.shape[0])
+        try:
+            return self._run(tokens, rows)
+        except RuntimeError as err:
+            if not is_gpu_timeout(err) or rows <= 1:
+                raise
+            half = max(1, rows // 2)
+            self.retries += 1
+            self.log(f"BlockwiseForward: GPU timeout with {rows} rows x {tokens.shape[1]} tokens; "
+                     f"retrying once with {half} rows ({err})")
+            mx.clear_cache()
+            self.max_rows = half
+            return self._run(tokens, half)
 
 
 def stream_blocks(model: nn.Module, tokens: mx.array, *,

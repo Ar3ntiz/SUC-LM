@@ -118,6 +118,11 @@ extension StudioStore {
                 if let updated=before.updatedInput {action.arguments=updated;record.details=action.summary}
                 mutateMessage(sessionID,messageID){$0.executedAction=action}
                 if web { try WebTools.validate(action,allowWeb:session.webToolsEnabled) }
+                if action.name=="mcp_call",let serverID=try? MCPCatalog.serverID(action.arguments["server"] ?? "",tools:mcpTools),let reason=mcpConnections[serverID]?.blockedToolMessage {
+                    record.state="blocked";record.result=reason;recordAction(sessionID,record)
+                    finishAgentReport(sessionID,reason:reason);completeSubagent(sessionID,result:.failure(MCPConnection.failure(reason)))
+                    return
+                }
                 var allowed=true
                 if !skill && !discovery && !ownedManagement {allowed=await approve(action,session:session,root:root)}
                 if !Task.isCancelled, forwardQueuedAtBoundary(sessionID,messageID:messageID) {
@@ -166,6 +171,13 @@ extension StudioStore {
                 }
                 if action.name=="mcp_call",let job=mcpJobs.jobs.first(where:{$0.recordID==record.id}) {
                     record.state=job.running ? "running":job.state=="completed" ? "completed":job.state=="cancelled" ? "cancelled":"error"
+                }
+                if mcpManagement,let job=mcpJobs.owned(action.arguments["job_id"],session:sessionID) {
+                    record.state=job.running || job.state=="completed" ? "completed":job.state=="cancelled" ? "cancelled":"error"
+                }
+                if management,let job=commandJobs.owned(action.arguments["job_id"],session:sessionID) {
+                    let state=job.snapshot().state
+                    record.state=state=="running" || state=="completed" ? "completed":state=="cancelled" ? "cancelled":"error"
                 }
                 recordAction(sessionID,record);recorded=true
                 let after=await invokeHooks("PostToolUse",session:session,action:action,extra:["tool_response":result])

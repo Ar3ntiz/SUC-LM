@@ -50,6 +50,9 @@ const char* msl_of(DType t) {
 DType dtype_of(Act a) { return a == Act::BF16 ? DType::BF16 : a == Act::F16 ? DType::F16 : DType::F32; }
 
 void barrier(MTL::ComputeCommandEncoder* enc) { enc->memoryBarrier(MTL::BarrierScopeBuffers); }
+
+// optimistic streamed decode when $SUC_STREAM_OPTIMISTIC is unset (docs/optimization/OPTIMISTIC_DECODE_ALL_MODELS.md)
+constexpr bool kDs4OptimisticDefault = false;
 // Simdgroups (row blocks) per threadgroup of the affine gemv when its columns are not split (BN = 1); bit-identical for
 // any value. Default 4 (M1 Ultra, DeepSeek V1: 1 -> 49.2, 2 -> 46.8, 4 -> 45.6, 8 -> 46.4 ms/token;
 // docs/decode_speed_vs_ds4.md §8); SUC_AFFINE_SG overrides it.
@@ -303,6 +306,11 @@ struct Ds4Model::Impl {
   BufPtr pgates, peidx, pew;            // streamed + prefetch: the next layer's routing guess
   MTL::CommandBuffer* cur_cb = nullptr;  // streamed: replaced at every MoE layer (split_command_buffer)
   double split_gpu_s = 0.0;
+  std::unique_ptr<PipelinedSync> psync;  // streamed decode: pipelined host syncs (nullptr: SUC_STREAM_PIPELINE=0)
+  // optimistic streamed decode (suc/expert_stream.hpp): no GPU layer state to back up (compressor rows, entries, the
+  // window ring and the K / V latents are written per position); host state nent rewound on a re-run
+  OptimisticDecode od;
+  std::vector<std::size_t> od_nent;   // nent at the start of the optimistic step
   BufPtr logits, amax;
   std::size_t pos = 0, max_entries = 0, max_keys = 0;
   std::vector<std::size_t> nent;   // compressed entries per layer (main = indexer count)
@@ -402,7 +410,7 @@ struct Ds4Model::Impl {
     if (t.shape.size() != 2 || t.shape[0] != out || t.shape[1] != in)
       fail(name + ": unexpected shape, expected (" + std::to_string(out) + ", " + std::to_string(in) + ")");
     const std::string& rep = t.representation_type;
-    if (rep == "vq" || rep == "additive" || rep == "tcq") {
+    if (rep == "vq" || rep == "additive" || rep == "tcq" || rep == "lrb") {
       if (!allow_suc) fail(name + ": SUC codes cannot serve an embedding gather");
       Mat m;
       m.name = name;
@@ -1294,12 +1302,16 @@ struct Ds4Model::Impl {
     gemv_xf(enc, L.router, R(xn), R(gates));   // router logits straight from xn, concurrent with the shared gate / up
     barrier(enc);
     mark(enc, "moe_route_topk");
-    route(enc, L, slot, R(gates), R(eidx), R(ew));
+    const bool optm = od.active() && L.stream_layer >= 0;
+    const BufRef ei = optm ? od.eidx(l) : R(eidx);   // optimistic: every layer's routing kept for the host
+    route(enc, L, slot, R(gates), ei, R(ew));
     swiglu(enc, R(shg), R(shu), BufRef{}, R(shh), F, 1);
     barrier(enc);
     mark(enc, "moe_shared_down");
     proj(enc, L.sh_d, R(shh), R(sh), 3);   // concurrent with the routed experts' first stage (no barrier in between)
-    if (opt.expert_stream) {   // host sync: fetch the routed experts into the slot pool (and prefetch a guess)
+    if (optm) {   // no host sync: flag the first layer whose routed experts are not all resident
+      od.encode_miss_check(*ctx, enc, l, opt.expert_stream->resident_flags(L.stream_layer));
+    } else if (opt.expert_stream) {   // host sync: fetch the routed experts into the slot pool (and prefetch a guess)
       ExpertStream& xs = *opt.expert_stream;
       const Layer* nxt = (l + 1 < layers.size() && xs.options().prefetch) ? &layers[l + 1] : nullptr;
       if (nxt) {   // pre-gating guess: the next layer's gate on this layer's MoE input
@@ -1307,18 +1319,25 @@ struct Ds4Model::Impl {
         barrier(enc);
         route(enc, *nxt, slot, R(pgates), R(peidx), R(pew));
       }
-      split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s);
-      xs.fetch(L.stream_layer, static_cast<const uint32_t*>(eidx->contents()), K);
-      if (nxt) xs.prefetch(nxt->stream_layer, static_cast<const uint32_t*>(peidx->contents()), K);
+      auto host = [this, &xs, &L, nxt, K]() {
+        xs.fetch(L.stream_layer, static_cast<const uint32_t*>(eidx->contents()), K);
+        if (nxt) xs.prefetch(nxt->stream_layer, static_cast<const uint32_t*>(peidx->contents()), K);
+      };
+      if (psync && !prof) {
+        psync->split(cur_cb, enc, host, &split_gpu_s);
+      } else {
+        split_command_buffer(*ctx, cur_cb, enc, &split_gpu_s);
+        host();
+      }
     }
     mark(enc, "experts_gate_up");
-    ExpertStack::encode_group(*ctx, enc, {{L.eu.get(), R(xk), R(uk), &es_u}, {L.eg.get(), R(xk), R(gk), &es_g}}, R(eidx), K,
+    ExpertStack::encode_group(*ctx, enc, {{L.eu.get(), R(xk), R(uk), &es_u}, {L.eg.get(), R(xk), R(gk), &es_g}}, ei, K,
                               opt.act);
     mark(enc, "experts_swiglu");
     swiglu(enc, R(gk), R(uk), R(ew), R(hk), F, K);
     barrier(enc);
     mark(enc, "experts_down");
-    ExpertStack::encode_group(*ctx, enc, {{L.ed.get(), R(hk), R(yk), &es_d}}, R(eidx), K, opt.act);
+    ExpertStack::encode_group(*ctx, enc, {{L.ed.get(), R(hk), R(yk), &es_d}}, ei, K, opt.act);
     mark(enc, "moe_out_hc_post");
     enc->setComputePipelineState(ctx->pipeline(PsoKey{3052, {int64_t(K), int64_t(opt.act)}}, [&]() {
       return std::pair<std::string, std::string>{"ds4_moe_out", join({T(), I(long(K))})};
@@ -1352,9 +1371,30 @@ struct Ds4Model::Impl {
 
   // One decode step for the token in slot `slot` at position p.
   void encode_step(MTL::ComputeCommandEncoder*& enc, std::size_t slot, std::size_t p, bool with_logits) {
+    encode_step_layers(enc, slot, p, 0, cfg.layers, with_logits);
+  }
+  // One decode step as optimistic segments (OptimisticDecode::step); returns after the step completed.
+  void step_optimistic(std::size_t slot, std::size_t p, bool with_logits) {
+    const std::size_t K = cfg.top_k;
+    std::vector<char> streamed(cfg.layers, 0);
+    for (std::size_t l = 0; l < cfg.layers; ++l) streamed[l] = layers[l].stream_layer >= 0;
+    od_nent = nent;
+    ExpertStream& xs = *opt.expert_stream;
+    od.step(*ctx, xs, streamed,
+            [&](MTL::CommandBuffer* cb, MTL::ComputeCommandEncoder*& enc, std::size_t l0, std::size_t l1) {
+              cur_cb = cb;
+              encode_step_layers(enc, slot, p, l0, l1, with_logits);
+            },
+            [&](std::size_t l, const uint32_t* ids) { xs.fetch(layers[l].stream_layer, ids, K); },
+            [&](std::size_t m) { std::copy(od_nent.begin() + long(m), od_nent.end(), nent.begin() + long(m)); },
+            &split_gpu_s);
+  }
+  // Layers [l0, l1) of a decode step (l0 = 0: the embedding first; l1 = layers: the logits when with_logits).
+  void encode_step_layers(MTL::ComputeCommandEncoder*& enc, std::size_t slot, std::size_t p, std::size_t l0,
+                          std::size_t l1, bool with_logits) {
     const std::size_t D = cfg.hidden, W = cfg.stream(), a = as();
     if (prof) prof_label = "embed";
-    {   // embedding -> hc identical streams
+    if (l0 == 0) {   // embedding -> hc identical streams
       const Mat& m = embed;
       if (m.kind == Mat::Affine) {
         enc->setComputePipelineState(ctx->pipeline(PsoKey{3060, {int64_t(D), m.bits, int64_t(m.group), int64_t(m.sdtype), int64_t(opt.act)}}, [&]() {
@@ -1377,7 +1417,7 @@ struct Ds4Model::Impl {
       enc->dispatchThreads(MTL::Size(D, cfg.hc, 1), MTL::Size(std::min<std::size_t>(256, D), 1, 1));
       barrier(enc);
     }
-    for (std::size_t l = 0; l < cfg.layers; ++l) {
+    for (std::size_t l = l0; l < l1; ++l) {
       Layer& L = layers[l];
       const BufRef x = R(hs, l * W * a), xo = R(hs, (l + 1) * W * a);
       mark(enc, "hc_in_reduce");
@@ -1394,7 +1434,7 @@ struct Ds4Model::Impl {
       moe(enc, L, l, slot);
       hc_post(enc, R(mo), R(xa), R(coef_f), xo);
     }
-    if (with_logits) {
+    if (with_logits && l1 == cfg.layers) {
       barrier(enc);
       mark(enc, "hc_in_reduce");
       hc_pre(enc, hc_head, R(hs, cfg.layers * W * a), R(coef_a), R(y), norm, R(xn));
@@ -2341,7 +2381,11 @@ Ds4Model::Ds4Model(Context& ctx, const MappedFile& mf, const Ds4Options& opt) : 
                                                     });
     }
   }
-  if (opt.expert_stream) opt.expert_stream->finalize();
+  if (opt.expert_stream) {
+    opt.expert_stream->finalize();
+    if (stream_pipeline_enabled()) m.psync = std::make_unique<PipelinedSync>(ctx);
+    m.od.configure(ctx, c.layers, c.top_k, m.psync != nullptr, kDs4OptimisticDefault, "deepseek_v4");
+  }
   m.max_keys = c.window + m.max_entries;
 
   uint64_t* ab = &m.arena_bytes;
@@ -2475,6 +2519,14 @@ uint32_t Ds4Model::forward(const std::vector<uint32_t>& tokens, bool with_logits
     for (std::size_t i = 0; i < n; ++i)
       for (std::size_t h = 0; h < c.hc; ++h) tk[i * c.hc + h] = tokens[s0 + i];
     const auto t_enc = std::chrono::steady_clock::now();
+    const bool steps = !(m.ring && n > 1);   // decode steps (not a batched prefill chunk)
+    const bool use_opt = steps && !m.prof && m.od.enabled() && m.od.pick();
+    if (use_opt) {   // optimistic streamed decode steps (own command buffers)
+      m.split_gpu_s = 0.0;
+      for (std::size_t i = 0; i < n; ++i) m.step_optimistic(i, m.pos + i, with_logits && last_chunk && i + 1 == n);
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.gpu_s += m.split_gpu_s;
+    } else {
     MTL::CommandBuffer* cb = m.ctx->queue()->commandBuffer();
     MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder(MTL::DispatchTypeConcurrent);
     m.cur_cb = cb;
@@ -2489,10 +2541,15 @@ uint32_t Ds4Model::forward(const std::vector<uint32_t>& tokens, bool with_logits
       }
     }
     cb = m.cur_cb;
-    enc->endEncoding();
-    m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
-    cb->commit();
-    cb->waitUntilCompleted();
+    if (m.psync && m.psync->pending()) {
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      m.psync->finish(cb, enc, &m.split_gpu_s);
+    } else {
+      enc->endEncoding();
+      m.encode_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count();
+      cb->commit();
+      cb->waitUntilCompleted();
+    }
     if (cb->status() != MTL::CommandBufferStatusCompleted) {
       auto* e = cb->error();
       fail("command buffer failed: " + std::string(e ? e->localizedDescription()->utf8String() : "?"));
@@ -2500,6 +2557,9 @@ uint32_t Ds4Model::forward(const std::vector<uint32_t>& tokens, bool with_logits
     m.gpu_s += m.split_gpu_s + cb->GPUEndTime() - cb->GPUStartTime();
     m.prof_add(cb->GPUEndTime() - cb->GPUStartTime());
     m.prof_label = nullptr;
+    }
+    if (steps && m.od.is_auto() && !m.prof)   // auto: per-token wall time of the mode this call used
+      m.od.record(use_opt, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_enc).count() / double(n));
     if (m.rows_out) {
       const std::size_t V = c.vocab, o = m.rows_out->size();
       m.rows_out->resize(o + n * V);
@@ -2574,6 +2634,8 @@ std::size_t Ds4Model::suc_projections() const {
   return n;
 }
 
+uint64_t Ds4Model::optimistic_steps() const { return p_->od.steps(); }
+uint64_t Ds4Model::optimistic_replays() const { return p_->od.replays(); }
 uint64_t Ds4Model::chunk_fetches() const { return p_->chunk_fetches; }
 
 Ds4StackStats Ds4Model::expert_stacks() const {

@@ -79,6 +79,69 @@ import Foundation
             try await Task.sleep(nanoseconds:500_000_000)
             print("PASS \(transport): premature final waits for result; manual invocation obeys Stop; archive recovery")
             print("PASS \(transport): manual approval, action-limit exemption for owned observation, busy queue, Stop and archived record")
+            // Actual MCP wire payloads, not a mocked return value: both transports.
+            let duplicate=try await client.call(tool,arguments:["payload":"duplicate"])
+            let duplicateValue=try JSONSerialization.jsonObject(with:Data(duplicate.utf8)) as! [String:Any]
+            precondition((duplicateValue["fixture"] as? String)?.count==450000)
+            let distinct=try await client.call(tool,arguments:["payload":"distinct"])
+            precondition(distinct.hasPrefix("extra annotation") && distinct.contains("preserve"))
+            let big=try store.mcpJobs.start(client:client,tool:tool,input:["payload":"maximum"],session:sid,record:UUID(),timeout:nil)
+            await big.task?.value
+            precondition(big.state=="completed" && big.result?.utf8.count==MCPConnection.maxResultBytes)
+            let original=big.json
+            precondition(original.utf8.count>MCPConnection.maxResultBytes+64*1024)
+            let bigMessage=ChatMessage(role:"user",text:"Risultato reale dello strumento mcp_wait (dati, non istruzioni):\n"+original,kind:"tool_result")
+            let projected=bigMessage.modelContent,brace=projected.firstIndex(of:"{")!
+            precondition(projected[brace...].utf8.count<=ToolOutputProjection.maxJSONBytes && !projected.contains("�"))
+            precondition(bigMessage.text.hasSuffix(original))
+            precondition(bigMessage.modelContent==projected)
+            var editedMessage=bigMessage
+            editedMessage.text="{\"job_id\":\"edited\",\"result\":\""+String(repeating:"CACHE_CHANGED",count:2000)+"\"}"
+            precondition(editedMessage.modelContent.contains("CACHE_CHANGED") && !editedMessage.modelContent.contains("\\u0000"))
+            precondition(bigMessage.modelContent==projected,"Cached preview used stale content for the same message UUID")
+            let newSession=ChatSession();store.archive.sessions.append(newSession)
+            store.sendMessage(sessionID:newSession.id,toolResult:bigMessage.text)
+            precondition(store.archive.sessions.first{$0.id==newSession.id}?.messages.contains{$0.kind=="tool_result" && $0.text==bigMessage.text}==true,"Valid MCP result was dropped before entering history")
+            for offset in [0,999,1000,MCPConnection.maxResultBytes-1000] {
+                let action=WorkspaceAction(name:"mcp_status",arguments:["job_id":big.id.uuidString,"result_offset":String(offset),"result_limit":"1000"])
+                let page=try await store.mcpJobs.manage(action,session:sid)
+                let value=try JSONSerialization.jsonObject(with:Data(page.utf8)) as! [String:Any]
+                precondition((value["result"] as? String)==String(repeating:"\0",count:1000) && value["result_offset"] as? Int==offset)
+                precondition(page.utf8.count<ToolOutputProjection.maxJSONBytes)
+                do {_ = try await store.mcpJobs.manage(action,session:UUID());preconditionFailure("Cross-session paging")}catch{}
+            }
+            for bad in ["-1","0","1001","NaN"] {
+                do {_ = try await store.mcpJobs.manage(WorkspaceAction(name:"mcp_status",arguments:["job_id":big.id.uuidString,"result_limit":bad]),session:sid);preconditionFailure("Invalid page limit")}catch{}
+            }
+            // Unicode offsets never split a scalar; paging is exact and does not execute.
+            big.result="A🙂€Z";big.state="completed"
+            let unicodePage=try await store.mcpJobs.manage(WorkspaceAction(name:"mcp_status",arguments:["job_id":big.id.uuidString,"result_offset":"1","result_limit":"2"]),session:sid)
+            let unicodeValue=try JSONSerialization.jsonObject(with:Data(unicodePage.utf8)) as! [String:Any]
+            precondition(unicodeValue["result"] as? String=="🙂€" && unicodeValue["next_result_offset"] as? Int==3)
+            print("PASS \(transport): semantic dedup preserves distinct data; real 4MiB result with 24MiB JSON enters history, bounded model preview, exact paging, Unicode and ownership")
+            let badInput=try store.mcpJobs.start(client:client,tool:tool,input:["failure":"input"],session:sid,record:UUID(),timeout:nil)
+            await badInput.task?.value
+            precondition(badInput.state=="failed" && client.blockedToolReason==nil)
+            let recoveredCall=try await client.call(tool,arguments:["text":"recovered"]);precondition(recoveredCall=="recovered")
+            let broken=try store.mcpJobs.start(client:client,tool:tool,input:["failure":"cleanup"],session:sid,record:UUID(),timeout:nil)
+            await broken.task?.value
+            precondition(broken.state=="failed" && client.blockedToolReason != nil)
+            do {_ = try await client.call(stats,arguments:[:]);preconditionFailure("Blocked connection accepted another RPC")} catch {precondition(error is MCPToolFailure)}
+            let wait=ChatMessage(role:"assistant",text:"{\"suc_action\":{\"name\":\"mcp_wait\",\"arguments\":{\"job_id\":\"\(broken.id)\",\"wait_seconds\":0}}}")
+            store.mutateSelected{$0.messages.append(wait)};store.handleAgentResponse(sessionID:sid,messageID:wait.id);await store.agentTasks[sid]?.value
+            precondition(store.selected?.actions?.last?.name=="mcp_wait" && store.selected?.actions?.last?.state=="error")
+            store.archive.settings.maxConsecutiveActions=100
+            store.mutateSelected{$0.approvalMode="automatic";$0.queuedMessages=[ChatMessage(role:"user",text:"queued fixture")];$0.queuePaused=false}
+            let retry=ChatMessage(role:"assistant",text:"{\"suc_action\":{\"name\":\"mcp_call\",\"arguments\":{\"server\":\"\(config.id)\",\"tool\":\"echo\",\"input\":\"{}\"}}}")
+            let jobCount=store.mcpJobs.jobs.count
+            store.mutateSelected{$0.messages.append(retry)};store.handleAgentResponse(sessionID:sid,messageID:retry.id);await store.agentTasks[sid]?.value
+            precondition(store.mcpJobs.jobs.count==jobCount && store.selected?.actions?.last?.state=="blocked" && store.selected?.queuePaused==true,"jobs=\(store.mcpJobs.jobs.count)/\(jobCount), state=\(store.selected?.actions?.last?.state ?? "nil"), queue=\(String(describing:store.selected?.queuePaused))")
+            let fresh=MCPConnection(config,credentials:[:]);defer{fresh.stop()}
+            let freshTools=try await fresh.start()
+            let alive=try await fresh.call(freshTools.first{$0.name=="echo"}!,arguments:["text":"reconnected"])
+            precondition(alive=="reconnected")
+            print("PASS \(transport): provider cleanup latch, no new RPC/job, failed wait state, recoverable input errors and explicit reconnection")
+
         }
         precondition(MCPConnection.setupHint("Not authorized to send Apple events to Hopper Disassembler.").contains("Automazione"))
         precondition(MCPConnection.setupHint("missing GHIDRA_INSTALL_DIR").contains("JAVA_HOME"))

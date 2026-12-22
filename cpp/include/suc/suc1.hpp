@@ -31,6 +31,7 @@ inline constexpr uint32_t kFormatVersion = 1;
 inline constexpr uint64_t kAlignment = 64;
 inline constexpr uint64_t kHeaderSize = 64, kFooterSize = 64;
 inline constexpr uint64_t kFlagCodebooks = 1, kFlagResidual = 2, kFlagRotation = 4;
+inline constexpr uint64_t kFlagLowrankBinary = 8;   // representation "lrb" present (docs/format.md §5.6)
 inline constexpr uint32_t kChecksumSha256 = 1;
 
 struct Header {

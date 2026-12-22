@@ -134,7 +134,11 @@ SwitchLinear SwitchLinear::build(Context& ctx, const MappedFile& mf, const std::
     ts[e] = f.find_tensor(n);
     if (!ts[e]) throw FormatError(S.name_ + ": missing expert tensor " + n + " (all experts must be present)");
     std::string why;
-    if (!Linear::supported(*ts[e], &why)) throw FormatError(n + ": " + why);
+    if (ts[e]->representation_type == "affine") {   // build_affine checks the arrays
+      if (ts[e]->has_residual()) throw FormatError(n + ": affine experts with a residual are not supported");
+    } else if (!Linear::supported(*ts[e], &why)) {
+      throw FormatError(n + ": " + why);
+    }
     const std::string& rt = ts[e]->residual_type;
     if (rt != "none" && rt != "sparse_fp16" && rt != "sparse_int8" && rt != "columns_fp16" && rt != "columns_int8")
       throw FormatError(n + ": residual " + rt + " is not supported for expert stacks");
@@ -150,6 +154,18 @@ SwitchLinear SwitchLinear::build(Context& ctx, const MappedFile& mf, const std::
   for (std::size_t e = 0; e < E && layout == StackLayout::Streamed; ++e)   // streamed slots: slot s = expert s
     if (slots[e] >= 0 && slots[e] != int64_t(e)) throw FormatError(S.name_ + ": streamed slots must be identity or empty");
   (void)subset;
+  if (ts[first]->representation_type == "lrb") {
+    std::vector<uint8_t> em(E, 0);
+    for (std::size_t e = 0; e < E; ++e) em[e] = empty(e);
+    S.build_lrb(ctx, mf, ts, em, layout);
+    return S;
+  }
+  if (ts[first]->representation_type == "affine") {
+    std::vector<uint8_t> em(E, 0);
+    for (std::size_t e = 0; e < E; ++e) em[e] = empty(e);
+    S.build_affine(ctx, mf, ts, em, layout);
+    return S;
+  }
   // ---- common layout (= suc_switch._layout: codec, index bits, codebook shape, rotation sides; and the shape)
   const TensorDesc& t0 = *ts[first];
   S.out_ = t0.shape[0];
@@ -491,7 +507,159 @@ constexpr int kSwitchVecRows = 2;
 
 // = suc_switch.gather_matmul_metal(x, ..., tile_experts = eidx, tile = 1), HM = 0; the codebook source and the row
 // blocking of the vec kernel may differ from Python's (CBTG = 0, lookup_rows(1)) without changing any output bit.
+void SwitchLinear::build_lrb(Context& ctx, const MappedFile& mf, const std::vector<const TensorDesc*>& ts,
+                            const std::vector<uint8_t>& empty, StackLayout layout) {
+  if (layout == StackLayout::Streamed) throw FormatError(name_ + ": lrb expert stacks cannot be streamed");
+  const std::size_t E = ts.size();
+  const TensorDesc& t0 = *ts[0];
+  lrb_ = true;
+  out_ = t0.shape[0];
+  in_ = t0.shape[1];
+  bits_ = 1;
+  layout_ = StackLayout::Table;
+  // every expert: the Linear checks of the arrays, one layout for the stack (= lrb_layout)
+  const char* keys[5] = {"u_sign", "vt_sign", "h", "g", "l"};
+  Segs seg[5];
+  for (auto& sg : seg) sg.off.resize(E);
+  for (std::size_t e = 0; e < E; ++e) {
+    const TensorDesc& t = *ts[e];
+    if (t.representation_type != "lrb" || t.shape != t0.shape)
+      throw FormatError(t.name + ": experts differ in shape or code layout (lrb stacks hold lrb experts only)");
+    const Linear L = Linear::from_file(ctx, mf, t);   // validates the arrays (zero-copy views, nothing uploaded)
+    if (e == 0) lrb_l_ = L.lrb_layout();
+    else if (!(L.lrb_layout() == lrb_l_)) throw FormatError(t.name + ": lrb experts of one stack differ in rank / paths");
+    for (int a = 0; a < 5; ++a) {
+      const ArrayRecord& r = t.array(keys[a]);
+      seg[a].off[e] = r.offset;
+      seg[a].nbytes = r.nbytes;
+    }
+  }
+  BufRef* dst[5] = {&lu_, &lvt_, &lh_, &lg_, &ll_};
+  const std::size_t elem[5] = {4, 4, 2, 2, 2};
+  std::vector<uint64_t> rel[5];
+  for (int a = 0; a < 5; ++a) {
+    *dst[a] = mf.at(seg[a].lo(), seg[a].hi() - seg[a].lo());
+    for (std::size_t e = 0; e < E; ++e) rel[a].push_back((seg[a].off[e] - seg[a].lo()) / elem[a]);
+    zero_copy_bytes_ += E * seg[a].nbytes;
+    weight_bytes_ += E * seg[a].nbytes;
+  }
+  std::vector<uint64_t> e1(3 * E), e2(3 * E);
+  for (std::size_t e = 0; e < E; ++e) {
+    e1[3 * e] = rel[1][e], e1[3 * e + 1] = rel[3][e], e1[3 * e + 2] = rel[4][e];   // vt, g, l
+    e2[3 * e] = rel[0][e], e2[3 * e + 1] = rel[2][e], e2[3 * e + 2] = rel[2][e];   // u, h, h
+    if (empty[e]) e1[3 * e] = e2[3 * e] = ~uint64_t(0);
+  }
+  empty_ = empty;
+  leoff1_ = ctx.upload(e1.data(), e1.size() * 8);
+  leoff2_ = ctx.upload(e2.data(), e2.size() * 8);
+  copied_bytes_ += 2 * e1.size() * 8;
+}
+
+void SwitchLinear::encode_lrb_stage(Context& ctx, MTL::ComputeCommandEncoder* enc, int stage, BufRef x, BufRef eidx,
+                                    BufRef y, std::size_t N, Act act, Workspace& ws) const {
+  // = lrb_gather_matmul_metal(tile = 1): kind "tg", NB = 1, N tiles, MODE of the activation dtype
+  const BufRef t{ws.y32.get(), 0};
+  const int mode = lrb_mode(act);
+  if (stage == 1)
+    metal::encode_lrb_stage(ctx, enc, LrbKind::Tg, 1, lrb_l_, x, act, lvt_, lg_, ll_, t, Act::F32, 1, mode, N, 2, eidx,
+                            {leoff1_.get(), 0});
+  else
+    metal::encode_lrb_stage(ctx, enc, LrbKind::Tg, 2, lrb_l_, t, Act::F32, lu_, lh_, lh_, y, act, 1, mode, N, 2, eidx,
+                            {leoff2_.get(), 0});
+}
+
+// Affine experts: the arrays of every expert read in place (Table layout), checked as the qwen4_exp graph checks an
+// affine projection (MLX affine layout: packed (out, words) u32, scales / biases (out, in / group) of one float dtype).
+void SwitchLinear::build_affine(Context& ctx, const MappedFile& mf, const std::vector<const TensorDesc*>& ts,
+                                const std::vector<uint8_t>& empty, StackLayout layout) {
+  if (layout == StackLayout::Streamed) throw FormatError(name_ + ": affine expert stacks cannot be streamed");
+  const std::size_t E = ts.size();
+  const TensorDesc& t0 = *ts[0];
+  if (t0.shape.size() != 2) throw FormatError(t0.name + ": affine expert is not 2-D");
+  affine_ = true;
+  out_ = t0.shape[0];
+  in_ = t0.shape[1];
+  const Json& p0 = *t0.params;
+  bits_ = unsigned(p0["bits"].as_uint());
+  a_group_ = std::size_t(p0["group_size"].as_uint());
+  if (bits_ != 2 && bits_ != 3 && bits_ != 4 && bits_ != 5 && bits_ != 6 && bits_ != 8)
+    throw FormatError(t0.name + ": affine bits " + std::to_string(bits_));
+  if (!a_group_ || in_ % a_group_) throw FormatError(t0.name + ": in_features must be a multiple of group_size");
+  words_ = words_per_row(in_, bits_);
+  layout_ = StackLayout::Table;
+  const char* keys[3] = {"indices", "scales", "biases"};
+  Segs seg[3];
+  for (auto& sg : seg) sg.off.resize(E);
+  for (std::size_t e = 0; e < E; ++e) {
+    const TensorDesc& t = *ts[e];
+    if (t.representation_type != "affine" || t.shape != t0.shape || t.has_residual())
+      throw FormatError(t.name + ": experts differ in shape or code layout (affine stacks hold affine experts only)");
+    const Json& p = *t.params;
+    if (p["bits"].as_uint() != bits_ || p["group_size"].as_uint() != a_group_)
+      throw FormatError(t.name + ": affine experts of one stack differ in bits / group_size");
+    const ArrayRecord& qi = t.array("indices");
+    const ArrayRecord& sc = t.array("scales");
+    const ArrayRecord& bi = t.array("biases");
+    if (!qi.packed || qi.bits != bits_ || qi.shape != std::vector<uint64_t>{out_, words_})
+      throw FormatError(t.name + ": affine index layout");
+    if (sc.dtype != bi.dtype || sc.shape != std::vector<uint64_t>{out_, in_ / a_group_} || sc.shape != bi.shape)
+      throw FormatError(t.name + ": affine scales / biases");
+    if (sc.dtype != DType::F16 && sc.dtype != DType::BF16 && sc.dtype != DType::F32)
+      throw FormatError(t.name + ": affine scale dtype");
+    if (e == 0) a_sdtype_ = sc.dtype;
+    else if (sc.dtype != a_sdtype_) throw FormatError(t.name + ": affine experts of one stack differ in scale dtype");
+    const ArrayRecord* rec[3] = {&qi, &sc, &bi};
+    for (int a = 0; a < 3; ++a) {
+      seg[a].off[e] = rec[a]->offset;
+      seg[a].nbytes = rec[a]->nbytes;
+    }
+  }
+  const std::size_t selem = a_sdtype_ == DType::F32 ? 4 : 2;
+  const std::size_t elem[3] = {4, selem, selem};
+  for (int a = 0; a < 3; ++a)
+    for (std::size_t e = 0; e < E; ++e)
+      if (seg[a].off[e] % elem[a]) throw FormatError(ts[e]->name + ": misaligned affine " + keys[a]);
+  BufRef* dst[3] = {&packed_, &scales_, &biases_};
+  std::vector<uint64_t> eoff(3 * E);
+  for (int a = 0; a < 3; ++a) {
+    *dst[a] = mf.at(seg[a].lo(), seg[a].hi() - seg[a].lo());
+    for (std::size_t e = 0; e < E; ++e) eoff[3 * e + a] = (seg[a].off[e] - seg[a].lo()) / elem[a];
+    zero_copy_bytes_ += E * seg[a].nbytes;
+    weight_bytes_ += E * seg[a].nbytes;
+  }
+  for (std::size_t e = 0; e < E; ++e)
+    if (empty[e]) eoff[3 * e] = ~uint64_t(0);
+  empty_ = empty;
+  eoff_ = ctx.upload(eoff.data(), eoff.size() * 8);
+  copied_bytes_ += eoff.size() * 8;
+  codebooks_ = ctx.dummy();
+}
+
+// tiles of bt rows (x / y rows t · bt + b), tile t through expert teidx[t]; MLX gemv tiling of nn.Linear (as the qwen4_exp
+// graph's affine projections): SN = 4 for in <= 64 else 32, BN = 8 when in >= 16 · out (in > 64) else 1, TN = 4.
+void SwitchLinear::encode_affine(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef teidx, BufRef y,
+                                 std::size_t tiles, std::size_t bt, Act act) const {
+  if (bt < 1 || bt > 16) fail(name_ + ": affine tile height " + std::to_string(bt));
+  const int sn = in_ <= 64 ? 4 : 32;
+  const int bn = (in_ > 64 && in_ >= 16 * out_) ? 8 : 1;
+  const int sm = 32 / sn;
+  const char* sd = a_sdtype_ == DType::F16 ? "half" : a_sdtype_ == DType::BF16 ? "bfloat" : "float";
+  const std::string targs = join({act_msl(act), I(long(bits_)), I(long(a_group_)), I(long(in_)), I(long(out_)),
+                                  I(long(words_)), sd, I(sn), "4", I(bn), I(long(bt))});
+  enc->setComputePipelineState(ctx.pipeline("suc_switch_affine_tab", targs));
+  set(enc, x, 0);
+  set(enc, packed_, 1);
+  set(enc, scales_, 2);
+  set(enc, biases_, 3);
+  set(enc, y, 4);
+  set(enc, teidx, 5);
+  enc->setBuffer(eoff_.get(), 0, 6);
+  enc->dispatchThreadgroups(MTL::Size((out_ + sm - 1) / sm, tiles, 1), MTL::Size(32 * bn, 1, 1));
+}
+
 std::size_t SwitchLinear::max_tile_rows(const Context& ctx) const {
+  if (affine_) return 16;   // suc_switch_affine_tab: every row's arithmetic is that of the one-row launch
+  if (lrb_) return 1;   // LrbSwitchLinear: one tile per row
   if (tcq_) return kTcqExactRows;   // tcq vec kernel: no row's arithmetic depends on the tile height
   if (1 >= ctx.mma_min_batch(int(M_))) return 1;   // decode runs the mma lookup: no row-exact batched variant
   // suc_lookup_vec's CHUNK switch (the per-lane group assignment) as a function of BT
@@ -517,6 +685,11 @@ void SwitchLinear::encode_kernel(Context& ctx, MTL::ComputeCommandEncoder* enc, 
     if (N != tiles->count * bt) fail(name_ + ": tiled rows must be count * bt");
     eidx = tiles->teidx;
     N = tiles->count;
+  }
+  if (affine_) {
+    if (xa != ya) fail(name_ + ": affine experts write the activation dtype");
+    encode_affine(ctx, enc, x, eidx, y, N, bt, xa);
+    return;
   }
   if (tcq_) {   // = tcq_gather_matmul_metal(x, words, scales, tile_experts, tile = bt): vec for bt < 5
     const bool tab = layout_ == StackLayout::Table || layout_ == StackLayout::Streamed;
@@ -616,6 +789,17 @@ void SwitchLinear::bind_expert(std::size_t e, MTL::Buffer* pool, uint64_t packed
 void SwitchLinear::encode(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef eidx, BufRef y,
                           std::size_t N, Act act, Workspace& ws, const Tiles* tiles) const {
   if (!N) return;
+  if (lrb_) {   // tiles only reorder the rows (tile-major, eidx per row): every row stays its own tile
+    prepare(ctx, ws, N, act);
+    encode_lrb_stage(ctx, enc, 1, x, eidx, y, N, act, ws);
+    barrier(enc);
+    encode_lrb_stage(ctx, enc, 2, x, eidx, y, N, act, ws);
+    return;
+  }
+  if (affine_) {
+    encode_kernel(ctx, enc, x, eidx, y, N, act, act, tiles);
+    return;
+  }
   BufRef xr = x;
   if (rot_in_) {
     ensure(ctx, ws.xr, ws.xr_bytes, N * in_ * act_size(act));
@@ -671,6 +855,11 @@ void SwitchLinear::encode(Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef 
 }
 
 void SwitchLinear::prepare(Context& ctx, Workspace& ws, std::size_t N, Act act) const {
+  if (lrb_) {
+    ensure(ctx, ws.y32, ws.y32_bytes, N * lrb_l_.np * lrb_l_.rp * 4);
+    return;
+  }
+  if (affine_) return;
   if (rot_in_) ensure(ctx, ws.xr, ws.xr_bytes, N * in_ * act_size(act));
   if (rot_out_ || n_res_ > 0 || n_cols_ > 0) {
     ensure(ctx, ws.y32, ws.y32_bytes, N * out_ * 4);
@@ -684,6 +873,18 @@ void SwitchLinear::prepare(Context& ctx, Workspace& ws, std::size_t N, Act act) 
 bool SwitchLinear::encode_stage(int st, Context& ctx, MTL::ComputeCommandEncoder* enc, BufRef x, BufRef eidx, BufRef y,
                                 std::size_t N, Act act, Workspace& ws, bool masked, const Tiles* tiles) const {
   if (!N) return false;
+  if (lrb_) {   // stage 1: t = (x ⊙ g) S_Vtᵀ ⊙ l, stage 2: y = (t S_Uᵀ) ⊙ h (encode() puts the barrier between them)
+    if (masked) fail(name_ + ": masked writes need a column residual over an offset table");
+    if (st != 1 && st != 2) return false;
+    encode_lrb_stage(ctx, enc, st, x, eidx, y, N, act, ws);
+    return true;
+  }
+  if (affine_) {   // one launch (the lookup stage)
+    if (masked) fail(name_ + ": masked writes need a column residual over an offset table");
+    if (st != 1) return false;
+    encode_kernel(ctx, enc, x, eidx, y, N, act, act, tiles);
+    return true;
+  }
   const bool res = n_res_ > 0 || n_cols_ > 0, direct = !rot_out_ && !res;
   if (masked && !routed_writes()) fail(name_ + ": masked writes need a column residual over an offset table");
   const BufRef xr = rot_in_ ? BufRef{ws.xr.get(), 0} : x;
@@ -932,7 +1133,7 @@ std::vector<std::pair<uint32_t, uint32_t>> tile_runs(const uint32_t* teidx, std:
 }
 
 TilePlan plan_tiles(const std::vector<std::pair<uint32_t, uint32_t>>& rows, std::size_t max_bt,
-                    const std::vector<uint32_t>* rank, double alpha_arg) {
+                    const std::vector<uint32_t>* rank, double alpha_arg, std::size_t fixed_bt) {
   TilePlan P;
   if (rows.empty()) return P;
   max_bt = std::max<std::size_t>(1, std::min<std::size_t>(max_bt, 16));
@@ -959,7 +1160,9 @@ TilePlan plan_tiles(const std::vector<std::pair<uint32_t, uint32_t>>& rows, std:
   const double alpha = alpha_env ? std::atof(alpha_env) : alpha_arg >= 0.0 ? alpha_arg : 0.3;
   static const std::size_t force = [] { const char* v = std::getenv("SUC_TILE_BT"); return v ? std::size_t(std::atoi(v)) : 0; }();
   std::size_t bt = 1;
-  if (force) {
+  if (fixed_bt) {
+    while (bt * 2 <= std::min(fixed_bt, max_bt)) bt *= 2;
+  } else if (force) {
     while (bt * 2 <= std::min(force, max_bt)) bt *= 2;
   } else {
     double best = -1.0;

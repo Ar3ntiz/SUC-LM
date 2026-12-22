@@ -97,3 +97,13 @@ La coda consegna le correzioni ai confini sicuri del ciclo: prima di una propost
 ## 1.4.9.05 · build 47 — formati GLM e cicli
 
 Riconoscimento dei marcatori non canonici inline e recupero limitato, senza esecuzione di sintassi posizionale. Controllo runtime della quarta operazione consecutiva identica dopo tre risultati terminali uguali, con stato/attesa/annullamento esclusi. Piano `docs/optimization/PROGRESS_1.4.9.05_B47_IT.md`; risultati e limiti nel rapporto QA della release. Nessun comando della sessione reale eseguito dai test; motore e memoria invariati.
+
+
+## 1.4.9.05 · build 48 — output e provider MCP
+
+Anteprime limitate dei risultati dei comandi anche sullo storico, senza alterare i dati archiviati; priorità alla coda effettiva dell’output dopo overflow. Osservazioni dei job con esito corretto. Connessioni MCP sospese dopo cleanup strutturato non recuperabile, senza nuovi tentativi automatici; riconnessione esplicita dopo la risoluzione nel provider. Piano `docs/optimization/PROGRESS_1.4.9.05_B48_IT.md`.
+
+
+## 1.4.9.05 · build 49 — risultati MCP grandi
+
+Consegna corretta dopo l’espansione JSON; deduplicazione dei soli contenuti equivalenti, anteprime esplicite per il modello con originali conservati, lettura paginata dei job e titolo distinto per operazioni sospese. Piano: `docs/optimization/PROGRESS_1.4.9.05_B49_IT.md`.

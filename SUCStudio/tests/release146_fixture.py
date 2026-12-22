@@ -50,8 +50,16 @@ class Handler(BaseHTTPRequestHandler):
             assert len(system.encode()) < 8192
             assert 'HUGE_SCHEMA_MARKER' not in system
             if latest.startswith('Risultato reale dello strumento mcp_call'):
-                assert latest.endswith('x' * (4 * 1024 * 1024))
-                assert len(latest.encode()) > 4 * 1024 * 1024
+                # Build 49 sends an explicit bounded preview; Swift verifies the
+                # complete original in the job, message, action log and paging.
+                preview = json.loads(latest[latest.index('{'):])
+                assert preview['state'] == 'completed'
+                assert preview['model_output_truncated'] is True
+                assert preview['model_output_omitted_bytes'] > 4 * 1024 * 1024 - 8192
+                assert preview['job_id'] and 'mcp_status' in preview['model_output_notice']
+                assert 'output omitted from model preview' in preview['result']
+                assert preview['result'].startswith('x') and preview['result'].endswith('x')
+                assert len(latest[latest.index('{'):].encode()) <= 8192
                 text = 'Skill e MCP verificati.'
             elif latest.startswith('Risultato reale dello strumento mcp_schema'):
                 text = json.dumps({'suc_action': {'name': 'mcp_call', 'arguments': {'server': 'fixture', 'tool': 'echo', 'input': json.dumps({'result_bytes': 4 * 1024 * 1024})}}})

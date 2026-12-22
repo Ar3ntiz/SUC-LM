@@ -227,29 +227,18 @@ template <typename T, int BITS, int GS, int IN, int OUT, int WORDS, typename TS,
 // same per-element decode, the same j order, the same shuffle tree and simdgroup sum), so each output row is
 // bit-identical to a one-row launch. Rows r = tid.y · NB + b < nrows; x row r at x + r · xs, y row r at y + r · ys
 // (strides in elements). Grid of threadgroups (blocks, ceil(nrows / NB)).
+// Body of suc_gemv_affine_rows / suc_switch_affine_tab: rows r0 .. r0 + nb - 1 (nb <= NB) through one affine matrix
+// (packed / scales / biases already offset to it); tg = BN · SM · NB floats of threadgroup memory.
 template <typename T, int BITS, int GS, int IN, int OUT, int WORDS, typename TS, int SN, int TN, int BN, int NB>
-[[kernel]] void suc_gemv_affine_rows(
-    const device T* x [[buffer(0)]],
-    const device uint32_t* packed [[buffer(1)]],
-    const device TS* scales [[buffer(2)]],
-    const device TS* biases [[buffer(3)]],
-    device T* y [[buffer(4)]],
-    constant uint& nrows [[buffer(5)]],
-    constant uint& xs [[buffer(6)]],
-    constant uint& ys [[buffer(7)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint tpg_sg [[simdgroups_per_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
+inline void suc_affine_rows_impl(
+    const device T* x, const device uint32_t* packed, const device TS* scales, const device TS* biases, device T* y,
+    uint r0, int nb, uint xs, uint ys, threadgroup float* tg, uint3 tid, uint simd_gid, uint tpg_sg, uint simd_lid) {
     constexpr int SM = 32 / SN;
     constexpr int BLK = BN * SN * TN;
-    threadgroup float tg[BN * SM * NB];
     const int thrM = simd_lid / SN, thrN = simd_lid % SN;
     const int sgN = BN > 1 ? int(simd_gid) : 0;
     const int row = (BN > 1 ? int(tid.x) : int(tid.x * tpg_sg + simd_gid)) * SM + thrM;
     const bool live = row < OUT;
-    const uint r0 = tid.y * NB;
-    const int nb = int(min(uint(NB), nrows - r0));
     const ulong o = ulong(live ? row : 0);
     const device uint32_t* wr = packed + o * WORDS;
     const device TS* sr = scales + o * (IN / GS);
@@ -317,6 +306,53 @@ template <typename T, int BITS, int GS, int IN, int OUT, int WORDS, typename TS,
     if (sgN == 0 && thrN == 0 && live)
         for (int b = 0; b < NB; ++b)
             if (b < nb) y[ulong(r0 + b) * ys + row] = static_cast<T>(acc[b]);
+}
+
+template <typename T, int BITS, int GS, int IN, int OUT, int WORDS, typename TS, int SN, int TN, int BN, int NB>
+[[kernel]] void suc_gemv_affine_rows(
+    const device T* x [[buffer(0)]],
+    const device uint32_t* packed [[buffer(1)]],
+    const device TS* scales [[buffer(2)]],
+    const device TS* biases [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    constant uint& nrows [[buffer(5)]],
+    constant uint& xs [[buffer(6)]],
+    constant uint& ys [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint tpg_sg [[simdgroups_per_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    threadgroup float tg[BN * (32 / SN) * NB];
+    const uint r0 = tid.y * NB;
+    suc_affine_rows_impl<T, BITS, GS, IN, OUT, WORDS, TS, SN, TN, BN, NB>(
+        x, packed, scales, biases, y, r0, int(min(uint(NB), nrows - r0)), xs, ys, tg, tid, simd_gid, tpg_sg, simd_lid);
+}
+
+// Affine expert stack (SwitchLinear over affine experts, C++ only): tile t = tid.y holds rows t · NB .. t · NB + NB - 1
+// of x (N, IN) / y (N, OUT), all through expert teidx[t], whose arrays start at the element offsets eoff[3e + 0/1/2]
+// (packed / scales / biases) of the base views; eoff[3e] = ~0 marks an empty slot (its rows are skipped). Every row's
+// arithmetic is suc_gemv_affine's on that row alone (the decoded weight T(q·s + b) in MLX gemv order), so any NB gives
+// the same bits. Grid of threadgroups (blocks, tiles).
+template <typename T, int BITS, int GS, int IN, int OUT, int WORDS, typename TS, int SN, int TN, int BN, int NB>
+[[kernel]] void suc_switch_affine_tab(
+    const device T* x [[buffer(0)]],
+    const device uint32_t* packed [[buffer(1)]],
+    const device TS* scales [[buffer(2)]],
+    const device TS* biases [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const device uint32_t* teidx [[buffer(5)]],
+    const device ulong* eoff [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint tpg_sg [[simdgroups_per_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    threadgroup float tg[BN * (32 / SN) * NB];
+    const uint e = teidx[tid.y];
+    const ulong po = eoff[3 * e];
+    if (po == ~ulong(0)) return;
+    suc_affine_rows_impl<T, BITS, GS, IN, OUT, WORDS, TS, SN, TN, BN, NB>(
+        x, packed + po, scales + eoff[3 * e + 1], biases + eoff[3 * e + 2], y, tid.y * NB, NB, IN, OUT, tg, tid,
+        simd_gid, tpg_sg, simd_lid);
 }
 
 // Row gather / scatter of 32-bit words (batched MoE tiles): gather dst row j = src row map[j]; scatter dst row map[j] =
@@ -1396,4 +1432,19 @@ template<typename T, int D, int V, int QR>
    if(lane==0&&r0+r<rows)out[(ulong(r0+r)*grid.x+head)*V+sg*VD+j]=T(value);
   }
  }
+}
+
+// ---------------------------------------------------------------------------------------------- expert streaming
+// Optimistic streamed decode: flag = min(flag, layer) when one of the K routed experts eidx[0..K) is not resident
+// (resident[e] == 0) or the layer is forced to miss (force[layer] != 0, tests). One thread per routed expert.
+template <int K>
+[[kernel]] void suc_stream_miss(
+    const device uint32_t* eidx [[buffer(0)]],
+    const device uint32_t* resident [[buffer(1)]],
+    device atomic_uint* flag [[buffer(2)]],
+    const device uint32_t* force [[buffer(3)]],
+    constant uint32_t& layer [[buffer(4)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= uint(K)) return;
+    if (force[layer] != 0u || resident[eidx[i]] == 0u) atomic_fetch_min_explicit(flag, layer, memory_order_relaxed);
 }

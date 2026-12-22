@@ -14,14 +14,31 @@ import Foundation
   do{_ = try await store.delegateTask(WorkspaceAction(name:"delegate_task",arguments:["task":"nested"]),session:child);preconditionFailure("Nested delegate")}catch{}
   store.subtaskCounts[parent.id]=4
   do{_ = try await store.delegateTask(WorkspaceAction(name:"delegate_task",arguments:["task":"excess"]),session:parent);preconditionFailure("Delegate limit")}catch{}
-  store.archive.settings.hooks=[StudioHook(name:"Environment",event:"before_tool",command:"printf '%s' \"$SUC_HOOK_EVENT:$SUC_TOOL_NAME\"",enabled:true)]
   let helper=URL(fileURLWithPath:CommandLine.arguments[1])
-  try await store.runHooks("before_tool",session:parent,action:WorkspaceAction(name:"read_file",arguments:["path":"x"]),helperURL:helper)
-  precondition(store.selected!.actions!.last!.result.contains("before_tool:read_file"))
-  store.archive.settings.hooks=[StudioHook(name:"Block",event:"before_tool",command:"exit 3",enabled:true)]
-  do{try await store.runHooks("before_tool",session:parent,helperURL:helper);preconditionFailure("Hook should block")}catch{}
-  precondition(store.selected!.actions!.last!.state=="error")
+  let action=WorkspaceAction(name:"read_file",arguments:["path":"x"])
+  // Imported hooks require explicit review before they can execute.
+  let untrusted=StudioHook(name:"Untrusted",event:"before_tool",command:"touch untrusted-ran",enabled:true)
+  store.archive.settings.hooks=[untrusted]
+  try await store.runHooks("before_tool",session:parent,action:action,helperURL:helper)
+  precondition(!FileManager.default.fileExists(atPath:root.appendingPathComponent("untrusted-ran").path))
+  precondition(!store.operationJournal.entries.contains{$0.title=="Hook · Untrusted"})
+  let environment=StudioHook(name:"Environment",event:"before_tool",command:#"cat >/dev/null; printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"%s:%s"}}' "$SUC_HOOK_EVENT" "$SUC_TOOL_NAME""#,enabled:true)
+  store.archive.settings.hooks=[environment];store.reviewHook(environment)
+  try await store.runHooks("before_tool",session:parent,action:action,helperURL:helper)
+  precondition(store.hookContexts[parent.id]?.contains("before_tool:read_file")==true)
+  precondition(store.operationJournal.entries.last?.title=="Hook · Environment" && store.operationJournal.entries.last?.state=="Completata")
+  // Exit 2 is a valid explicit denial; other failures are journaled diagnostics.
+  let deny=StudioHook(name:"Block",event:"before_tool",command:"cat >/dev/null; printf blocked-fixture >&2; exit 2",enabled:true)
+  store.archive.settings.hooks=[deny];store.reviewHook(deny)
+  do{try await store.runHooks("before_tool",session:parent,helperURL:helper);preconditionFailure("Hook denial expected")}catch{precondition(error.localizedDescription.contains("blocked-fixture"))}
+  precondition(store.operationJournal.entries.last?.state=="Completata")
+  let failed=StudioHook(name:"Failed",event:"before_tool",command:"cat >/dev/null; exit 3",enabled:true)
+  store.archive.settings.hooks=[failed];store.reviewHook(failed)
+  try await store.runHooks("before_tool",session:parent,helperURL:helper)
+  precondition(store.operationJournal.entries.last?.title=="Hook · Failed" && store.operationJournal.entries.last?.state=="Errore")
+  let journalCount=store.operationJournal.entries.count
   store.archive.settings.hooks?[0].enabled=false;try await store.runHooks("before_tool",session:parent,helperURL:helper)
-  print("AutomationTests: isolated subagent, inherited permissions, results, nesting/count limits, hook environment/error/disable passed")
+  precondition(store.operationJournal.entries.count==journalCount)
+  print("AutomationTests: isolated subagent, inherited permissions, results, nesting/count limits, hook trust/environment/explicit denial/error/disable passed")
  }
 }

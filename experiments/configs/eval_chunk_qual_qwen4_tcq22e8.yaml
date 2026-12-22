@@ -1,0 +1,26 @@
+# Fixed held-out qualification (docs/optimization/QWEN4_CHUNK_QUALIFICATION_GATE.md); do not tune on these answers.
+# Same protocol as eval_efficiency_q38_chunks.yaml (October): suite_hard20, greedy, paired chunk 64 vs 1024, same binary.
+# Resident experts: streamed prefill/decode is bit-identical to resident at the same chunk (test_cpp_qwen4.py).
+name: eval_chunk_qual_qwen4_tcq22e8
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  role: target
+suite: experiments/eval/suite_hard20.json
+systems:
+  - name: chunk64_reference
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM-q4cpp/experiments/artifacts/qwen4_tcq22e8_trained.suc1
+    cpp_build: ~/suc-local/cpp-build-q4opt3
+    cpp_args: ["--chunk", "64"]
+  - name: chunk1024_candidate
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM-q4cpp/experiments/artifacts/qwen4_tcq22e8_trained.suc1
+    cpp_build: ~/suc-local/cpp-build-q4opt3
+    cpp_args: ["--chunk", "1024"]
+reference: chunk64_reference
+think_reply_reserve: 256
+teacher_forced_positions: 0
+compare_to: null

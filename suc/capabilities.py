@@ -34,6 +34,10 @@ CAPABILITIES: dict[str, dict] = {
                      python_runtime="codes", cpp_runtime="experts"),
     "tcq":      dict(encode=True, quality_decode=True, suc1_export=True, cpp_reference_decode=True,
                      python_runtime="codes", cpp_runtime="codes"),
+    # low-rank binary (LittleBit, docs/littlebit_plan.md): SUC1 representation "lrb" (global_flags bit 3, format.md
+    # §5.6); both runtimes run the sign words in place (no input rotation in the C++ runtime yet)
+    "lrb":      dict(encode=True, quality_decode=True, suc1_export=True, cpp_reference_decode=True,
+                     python_runtime="codes", cpp_runtime="codes"),
     "tcq:hyb":  dict(encode=True, quality_decode=True, suc1_export=False, cpp_reference_decode=False,
                      python_runtime=False, cpp_runtime=False),
 }

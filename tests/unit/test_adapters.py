@@ -74,7 +74,7 @@ def test_get_adapter_dispatch():
     assert isinstance(get_adapter(load("qwen3_30b_a3b_config.json")), Qwen3MoeAdapter)
 
 
-@pytest.mark.parametrize("cfg", [{"model_type": "llama"}, {}])
+@pytest.mark.parametrize("cfg", [{"model_type": "gpt2"}, {}])
 def test_unknown_model_type_raises(cfg):
     with pytest.raises(UnsupportedArchitecture):
         get_adapter(cfg)

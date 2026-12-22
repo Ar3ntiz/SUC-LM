@@ -1,11 +1,11 @@
-# SUC Studio 1.4.9.03 — Setup and usage
+# SUC Studio 1.5.1 — Setup and usage
 
 SUC Studio is a Universal macOS app for Apple Silicon and Intel Macs, requiring macOS 15 or later.
 Apple Silicon supports the SUC C++/Metal engine and remote servers. Intel Macs use remote OpenAI-compatible servers.
 
 ## Installation and updates
 
-Open `SUC-Studio-1.4.9.03-universal.pkg` and follow the installer. The app is installed in Applications. This local distribution uses ad-hoc app signing without Developer ID or notarization. Existing sessions and settings remain in the same data directory; do not delete that directory during an update. The installer does not start the app or load a model automatically.
+Open `SUC-Studio-1.5.1-universal.pkg` and follow the installer. The app is installed in Applications. This local distribution uses ad-hoc app signing without Developer ID or notarization. Existing sessions and settings remain in the same data directory; do not delete that directory during an update. The installer does not start the app or load a model automatically.
 
 To build from source, keep `SUCStudio` inside the parent SUC-LM project and run `SUCStudio/scripts/build.sh`, then `SUCStudio/scripts/package.sh`. The app uses the parent `cpp` engine, without a duplicated engine tree. Python can be selected with `PYTHON_BIN`.
 
@@ -19,7 +19,7 @@ Changing language does not translate existing messages, session names, instructi
 
 In **Server → Chat engine**, select **Local server** or **Remote server**. The corresponding configuration is shown.
 
-For local inference on Apple Silicon, choose a local SUC1 model and its matching `tokenizer.json` in Settings, set the context size and load the model. Files remain in their original locations. The loading indicator shows the engine phase; memory residency is an observation, not a completion percentage. The model is ready only when confirmed by the engine.
+For local inference on Apple Silicon, choose a local SUC1 model in Settings (a tokenizer in the same folder is found automatically; otherwise choose the matching `tokenizer.json`), set the context size and load the model. Files remain in their original locations. The loading indicator shows the engine phase; memory residency is an observation, not a completion percentage. The model is ready only when confirmed by the engine.
 
 For a remote server, enter its API base URL, model ID and API key if required. Use **Verify / models**, select the model and save. SUC Studio, DS4, LM Studio, llama.cpp and OpenAI-compatible routers can be used. HTTP is suitable only for trusted networks; prefer HTTPS for external servers. Prompts and attachments are sent to the selected server. API keys are stored in Keychain and excluded from chat exports.
 

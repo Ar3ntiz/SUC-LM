@@ -19,7 +19,7 @@ extension ChatSession {
 enum ContextBudget {
     static func estimate(_ text:String)->Int {text.isEmpty ? 0:max(1,(text.utf8.count+2)/3)}
     static func estimate(_ message:ChatMessage)->Int {
-        estimate(message.text)+8+(message.attachments ?? []).reduce(0){$0+estimate($1.text)+32+($1.isImage ? 1024:0)}
+        estimate(message.kind=="tool_result" ? message.modelContent:message.text)+8+(message.attachments ?? []).reduce(0){$0+estimate($1.text)+32+($1.isImage ? 1024:0)}
     }
     static func payload(_ value:Any?)->Int {
         if let text=value as? String{return estimate(text)}
@@ -177,6 +177,7 @@ extension StudioStore {
                 Task{@MainActor in await Task.yield();if let pending=self.pendingContextTools.removeValue(forKey:id) {self.sendMessage(sessionID:id,toolResult:pending.text,isToolResult:pending.isTool)} else {self.scheduleChatQueue(id)}}
             } catch {
                 preservePendingContextTool(id);finishAgentReport(id,reason:"Compattazione interrotta.");pauseChatQueue(id);actionNotice(id,"Compattazione non completata: \(error.localizedDescription) Lo storico e il contesto precedente sono conservati.")
+                completeSubagent(id,result:.failure(MCPConnection.failure(L("Continuazione interrotta: compattazione non completata. Lo storico originale è conservato."))))
             }
         }
     }
@@ -235,13 +236,21 @@ extension StudioStore {
         guard !session.activeContextMessages.isEmpty || used>=limit else{return false}
         guard session.autoCompact != false,!session.activeContextMessages.isEmpty else{
             error="Contesto insufficiente (circa \(used) token + \(maxTokens) di risposta / \(limit)). Usa /compact, riduci l’input o il massimo output."
-            pauseChatQueue(session.id);if let toolResult {pendingContextTools[session.id]=(toolResult,isTool);preservePendingContextTool(session.id);finishAgentReport(session.id,reason:"Contesto insufficiente per il risultato dello strumento.")};return true
+            pauseChatQueue(session.id);if let toolResult {
+                pendingContextTools[session.id]=(toolResult,isTool);preservePendingContextTool(session.id);finishAgentReport(session.id,reason:"Contesto insufficiente per il risultato dello strumento.")
+                if isTool {completeSubagent(session.id,result:.failure(MCPConnection.failure(L("Contesto insufficiente per il risultato dello strumento."))))}
+            };return true
         }
         // Retain the pending input separately until compaction succeeds.
         actionNotice(session.id,"La prossima richiesta raggiunge circa \(used) / \(limit) token: compattazione al 99% del contesto.")
         if let toolResult {pendingContextTools[session.id]=(toolResult,isTool)} else if !queued{enqueueDraft(session.id)}
         mutateSession(session.id){$0.compactRequested=""}
-        if toolResult==nil {startCompaction(session.id)} else {Task{@MainActor in await Task.yield();self.startCompaction(session.id)}}
+        if toolResult==nil {startCompaction(session.id)} else {Task{@MainActor in
+            await Task.yield()
+            guard self.pendingContextTools[session.id] != nil,
+                  self.archive.sessions.first(where:{$0.id==session.id})?.compactRequested != nil else{return}
+            self.startCompaction(session.id)
+        }}
         return true
     }
 }

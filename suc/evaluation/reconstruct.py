@@ -149,7 +149,10 @@ def reconstruct_model(model: nn.Module, store: SafetensorsStore, specs: Sequence
         kw = {"importance": importance.get(spec.name) if importance is not None else None} \
             if "importance" in inspect.signature(codec.encode).parameters else {}
         kw.update(rotation_kwargs(codec, spec.name, seed, rotation_groups))   # = candidate scoring (suc.quant.seeds)
-        if (hessians is not None and getattr(codec, "ldlq", True) and spec.name[:-7] in hessians
+        # only codecs tagged ldlq (tcq + ldlq configs, base or residual wrapper) take the hessian, as in candidate
+        # scoring (suc.allocation.greedy.trellis_kwargs); a residual-wrapped VQ / affine base accepts the keyword but
+        # its base does not
+        if (hessians is not None and getattr(codec, "ldlq", False) and spec.name[:-7] in hessians
                 and "hessian" in inspect.signature(codec.encode).parameters):
             kw["hessian"] = hessians[spec.name[:-7]]     # full input second moment (LDLQ, suc.quant.trellis)
         src = store.quant_source(spec.name) if hasattr(store, "quant_source") else None

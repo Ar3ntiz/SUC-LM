@@ -1,5 +1,25 @@
 # Changelog SUC Studio
 
+## 1.5.1 — build 52
+
+Il tokenizer accanto al modello viene trovato da solo anche quando non si chiama `tokenizer.json`: vale `<nome modello>-tokenizer.json` o l’unico file tokenizer della cartella. La ricerca si ripete al caricamento, se il tokenizer manca o è stato spostato. Con più candidati la scelta resta all’utente. Stessa ricerca in `suc1-generate` e `suc1-server`, quando la cache Hugging Face non lo contiene.
+
+## 1.5.1 — build 51
+
+Aggiornato il motore C++. Correzione dell’inferenza `--dtype f32` su M1 Ultra. Chunk di prefill scelto per singolo file in base alla qualifica anche per gli altri modelli pubblicati (1024 dove la prova di qualità è superata). Decode ottimistico in streaming esteso ai modelli MoE, automatico per Qwen3-30B-A3B e Qwen4, disattivato di default per DeepSeek e GLM. Riconosciuti i file DeepSeek-V4-Flash e GLM-5.3-Flash con scale addestrate. App invariata rispetto alla 1.5.0 build 50.
+
+## 1.5.0 — build 50
+
+Riepilogo rispetto alla 1.4.9.05 build 47. Build 48: anteprima limitata dell’output dei comandi per il modello, anche sullo storico, con registro preservato; stati corretti per i job MCP e shell falliti; connessioni MCP sospese dopo `cleanup_incomplete` non recuperabile fino alla riconnessione esplicita. Build 49: risultati MCP grandi consegnati senza overflow dopo l’espansione JSON, deduplicazione dei soli contenuti equivalenti, anteprime esplicite e lettura paginata dei risultati conservati. Correzioni qualificate: hook eseguiti solo tramite l’helper dei comandi, EPIPE su stdin gestito senza concedere permessi, policy, terminazione dei processi discendenti e cleanup; framing di store, motore e MCP stdio; proprietà dei risultati degli strumenti durante compattazione, contesto insufficiente e modello non pronto; consenso web limitato alla pagina di ricerca in un mondo JavaScript isolato; chiamate MCP manuali con sessione occupata; gate di qualifica dell’app. Nuove regressioni dedicate. Motore: supporto Qwen4-35B-A3B, decode ottimistico automatico per qwen4 in streaming, chunk di prefill scelto per file, kernel affine per esperti; payload dei modelli già pubblicati invariati. Android invariato.
+
+## 1.4.9.05 — build 49
+
+Corretta la consegna dei risultati MCP validi che crescono oltre il limite interno dopo l’incapsulamento JSON. Eliminati duplicati equivalenti fra testo e dati strutturati. Anteprime esplicite proteggono il contesto; risultati originali conservati e consultabili per frammenti senza rieseguire strumenti. Operazioni sospese distinte dagli errori. Motore e Android invariati.
+
+## 1.4.9.05 — build 48
+
+Output dei comandi inviato al modello con anteprima limitata, preservando il registro e proteggendo anche lo storico. Stati corretti per attese MCP e shell fallite. Le connessioni MCP con cleanup esplicitamente non recuperabile vengono sospese fino alla riconnessione, senza retry automatici. Motore e Android invariati.
+
 ## 1.4.9.05 — build 47
 
 Riconosciuti i marcatori tool_call attaccati alla prosa: recupero verso JSON canonico senza eseguire chiamate testuali. Codice ed esempi preservati; tentativi limitati. Bloccata la quarta operazione consecutiva identica dopo tre esiti uguali, con polling dei job escluso. Avviso e coda sospesa; nuovi turni consentono ulteriori prove. Motore e Android invariati.

@@ -13,6 +13,7 @@ import Foundation
         try server.run();defer{server.terminate()}
         let port=String(decoding:pipe.fileHandleForReading.availableData,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
         let helper=URL(fileURLWithPath:CommandLine.arguments[2])
+        precondition(StudioStore.commandHelper?.path == helper.path, "Expected real command helper in the test bundle")
         for model in ["before","during","approval"] {
             let work=root.appendingPathComponent(model);try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true)
             let store=StudioStore(storageURL:root.appendingPathComponent(model+".json"),commandHelperURL:helper);store.schedulingEnabled=false

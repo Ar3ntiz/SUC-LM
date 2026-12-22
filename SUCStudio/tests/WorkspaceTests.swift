@@ -13,11 +13,12 @@ import Foundation
   let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), outside=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true);try Data("outside".utf8).write(to:outside)
   defer{try? FileManager.default.removeItem(at:root);try? FileManager.default.removeItem(at:outside)}
-  // A single fenced object (```json or ```) and surrounding whitespace are accepted; JSON inside prose or extra keys are not.
+  // A terminal envelope may follow commentary on prior lines; inline examples and trailing prose stay invalid.
   precondition(WorkspaceAction.parse("```json\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```")?.name=="read_file")
   precondition(WorkspaceAction.parse("\n  ```\n{\"suc_action\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"q\"}}}\n```  \n")?.arguments==["query":"q"])
   precondition(WorkspaceAction.parse("  {\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n")?.name=="read_file")
-  for text in ["Ecco: {\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}","Cerco.\n```json\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```","```json\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```\nFatto.","```python\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```","```json\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```\n```json\n{}\n```","{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}},\"x\":1}","```json\n"+String(repeating:" ",count:128*1024)+"{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```"] { precondition(WorkspaceAction.parse(text)==nil,"Accepted: \(text.prefix(80))") }
+  precondition(WorkspaceAction.parse("Cerco.\n```json\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```")?.name=="read_file")
+  for text in ["Ecco: {\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}","```json\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```\nFatto.","```python\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```","```json\n{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```\n```json\n{}\n```","{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}},\"x\":1}","```json\n"+String(repeating:" ",count:128*1024)+"{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{}}}\n```"] { precondition(WorkspaceAction.parse(text)==nil,"Accepted: \(text.prefix(80))") }
   precondition(WorkspaceAction.parse("{\"suc_action\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"}}}")?.name=="read_file")
   for path in ["../escape","/etc/passwd"] {do{_ = try WorkspaceTools.resolve(path,root:root);preconditionFailure("Traversal accepted")}catch{}}
   try FileManager.default.createSymbolicLink(at:root.appendingPathComponent("link"),withDestinationURL:outside)
@@ -44,13 +45,16 @@ import Foundation
   let actual=try String(contentsOf:root.appendingPathComponent("actual.txt"),encoding:.utf8);precondition(actual=="real result")
   precondition(store.archive.sessions.first{$0.id==sessionID}!.actions?.last?.state=="completed")
   precondition(store.selected!.messages.isEmpty)
-  // Without work directory and model actions off, non-web actions are still ignored.
+  // Disabled non-web actions never execute; the released harness exposes a notice and hides wire JSON.
   store.newSession();let bareID=store.selected!.id
   let bareAction=ChatMessage(role:"assistant",text:"{\"suc_action\":{\"name\":\"write_file\",\"arguments\":{\"path\":\"bare.txt\",\"content\":\"never\"}}}")
   store.mutateSelected{$0.approvalMode="automatic";$0.messages.append(bareAction)};store.handleAgentResponse(sessionID:bareID,messageID:bareAction.id)
-  precondition(store.agentTasks[bareID]==nil && store.approvals.isEmpty && store.selected!.actions==nil && store.selected!.messages.last?.kind==nil && store.agentIterations[bareID]==nil)
-  precondition(bareAction.visibleInChat(agent:false,web:true) && !bareAction.visibleInChat(agent:true))
+  precondition(store.agentTasks[bareID]==nil && store.approvals.isEmpty && store.selected!.actions==nil && store.agentIterations[bareID]==nil)
+  precondition(store.selected!.messages.first{$0.id==bareAction.id}?.kind=="tool_call")
+  precondition(store.selected!.messages.contains{$0.kind=="action_notice" && $0.text.contains("Strumento non abilitato")})
+  precondition(!FileManager.default.fileExists(atPath:root.appendingPathComponent("bare.txt").path))
+  precondition(!bareAction.visibleInChat(agent:false,web:true) && !bareAction.visibleInChat(agent:true))
   try runWebToolsTests()
-  print("WorkspaceTests: strict action envelope (single fence accepted, prose rejected), non-web actions ignored without agent, paths/symlinks, file IO, disabled shell, command/cancellation, manual/automatic approval and session routing passed")
+  print("WorkspaceTests: terminal action envelope (commentary accepted, inline/trailing prose rejected), disabled non-web actions blocked with visible notice, paths/symlinks, file IO, disabled shell, command/cancellation, manual/automatic approval and session routing passed")
  }
 }

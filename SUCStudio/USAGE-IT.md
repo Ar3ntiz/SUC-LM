@@ -1,4 +1,4 @@
-# SUC Studio 1.4.9.03
+# SUC Studio 1.5.1
 
 Versione unica **SUC Studio**, Universal per Intel e Apple Silicon, macOS 15 o superiore.
 
@@ -6,7 +6,7 @@ Versione unica **SUC Studio**, Universal per Intel e Apple Silicon, macOS 15 o s
 - Intel: solo client OpenAI compatibile; nessun porting del motore SUC.
 - Sessioni/dati: `~/Library/Application Support/SUC Studio Universal Preview/`.
 - Bundle ID: `local.sucstudio.universal.app`. Identità e credenziali della versione Universal conservate.
-- Installazione: aprire `dist/SUC-Studio-1.4.9.03-universal.pkg`.
+- Installazione: aprire `dist/SUC-Studio-1.5.1-universal.pkg`.
   Installa `/Applications/SUC Studio.app` come unica versione del prodotto.
 - Il pacchetto usa firma ad hoc, senza Developer ID/notarizzazione.
 - Non importa automaticamente dati, plugin o credenziali dalla precedente versione non Universal.
@@ -90,7 +90,7 @@ Installare i Command Line Tools Apple (`xcode-select --install`), con SDK macOS 
 ./scripts/package.sh
 ```
 
-Output: `dist/SUC Studio.app` e `dist/SUC-Studio-1.4.9.03-universal.pkg`. Tutti i percorsi vengono calcolati rispetto agli script: la cartella deve restare all’interno di SUC-LM, accanto a `cpp/`. Per ricompilare da zero: `CLEAN=1 ./scripts/build.sh`. La app finale non richiede Python, Xcode, CLT o il repository.
+Output: `dist/SUC Studio.app` e `dist/SUC-Studio-1.5.1-universal.pkg`. Tutti i percorsi vengono calcolati rispetto agli script: la cartella deve restare all’interno di SUC-LM, accanto a `cpp/`. Per ricompilare da zero: `CLEAN=1 ./scripts/build.sh`. La app finale non richiede Python, Xcode, CLT o il repository.
 
 ## Installare e iniziare
 
@@ -175,7 +175,7 @@ curl --fail --location 'https://huggingface.co/Qwen/Qwen3-8B/resolve/main/tokeni
 
 Per Qwen3.8-Flash-Next, DeepSeek-V4-Flash e GLM-5.3-Flash usa il tokenizer della sorgente/snapshot impiegata nella compressione; in questa sessione non è stato possibile verificare le relative pagine pubbliche, quindi non vengono presentati link come confermati. Il progetto non contiene copie di questi tokenizer. Il tokenizer_id del SUC1, visibile con l’inspector del progetto, può identificare repository e SHA-256; in caso di hash errato recupera lo snapshot corretto senza aggirare la verifica.
 
-Nell’app seleziona il file in **Settings → Tokenizer JSON**. Se metti `tokenizer.json` accanto al `.suc1`, viene preselezionato alla scelta del modello. L’app non scarica tokenizer automaticamente e non converte `tokenizer.model`/GGUF in JSON.
+Nell’app seleziona il file in **Settings → Tokenizer JSON**. Se il tokenizer è accanto al `.suc1`, viene trovato da solo: `tokenizer.json`, `<nome modello>-tokenizer.json` o l’unico file `*tokenizer*.json` della cartella. Con più candidati va scelto a mano. L’app non scarica tokenizer automaticamente e non converte `tokenizer.model`/GGUF in JSON.
 
 ## Novità 0.3.0: trascina documenti nella chat
 
@@ -390,7 +390,7 @@ KL invariata su sei modelli; superati tutti i dodici confronti 8k/32k e i collau
 
 La lettura dello stream remoto avviene fuori dal thread dell’interfaccia; restano attivi cancellazione, controlli di dimensione e gestione UTF-8. Le metriche di prefill derivate dai tempi contano solo i token nuovi, mentre le velocità esplicite del server hanno precedenza. Con cache completa senza una velocità esplicita compare `—`. Le impostazioni, le sessioni e le API key esistenti vengono conservate.
 
-La 1.4.7.02 riduce il ritardo di ricezione nel client. La 1.4.7.03 aggiunge il checkpoint dei turni Qwen descritto sopra. Il primo turno lungo e le modifiche anteriori al prefisso salvato richiedono ancora il prefill completo. Template e kernel restano invariati. Per aggiornare chiudi l’app e avvia `dist/SUC-Studio-1.4.9.03-universal.pkg`; non occorre ricaricare o convertire i file SUC1 per usare il nuovo client remoto.
+La 1.4.7.02 riduce il ritardo di ricezione nel client. La 1.4.7.03 aggiunge il checkpoint dei turni Qwen descritto sopra. Il primo turno lungo e le modifiche anteriori al prefisso salvato richiedono ancora il prefill completo. Template e kernel restano invariati. Per aggiornare chiudi l’app e avvia `dist/SUC-Studio-1.5.1-universal.pkg`; non occorre ricaricare o convertire i file SUC1 per usare il nuovo client remoto.
 
 ### Avanzamento e velocità nella 1.4.7.04
 

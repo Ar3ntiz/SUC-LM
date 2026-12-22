@@ -123,6 +123,10 @@ class Glm5Model {
   std::size_t position() const;
   void reset();
   uint64_t chunk_fetches() const;   // expert fetches of layer-major prefill chunks (streamed experts), cumulative
+  // Optimistic streamed decode ($SUC_STREAM_OPTIMISTIC; suc/expert_stream.hpp OptimisticDecode): decode steps run that
+  // way, segment re-runs after a miss.
+  uint64_t optimistic_steps() const;
+  uint64_t optimistic_replays() const;
   // $SUC_GLM_PROFILE=1: GPU seconds per prefill stage of the batched chunks (each stage its own command buffer)
   std::vector<std::pair<std::string, double>> profile() const;
   void reset_profile();

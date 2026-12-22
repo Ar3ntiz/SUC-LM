@@ -42,6 +42,7 @@
 #include "suc/live_prefix.hpp"
 #include "suc/inference_engine.hpp"
 #include "suc/adaptive_prefill.hpp"
+#include "suc/sha256.hpp"
 #include "suc/qwen4.hpp"
 #include "suc/request_params.hpp"
 #include "suc/sampling.hpp"
@@ -572,7 +573,7 @@ static bool handle_completion(Server& S, int fd, const HttpRequest& rq, bool cha
         if (const Json* t = field(*k, "enable_thinking"); t && t->is_bool()) think = t->as_bool();
       if (const Json* e = field(b, "reasoning_effort")) {
         if (!e->is_string() || !valid_effort(e->as_string()))
-          throw HttpError(400, "reasoning_effort: xhigh|medium|low (qwen4_exp) or low|high|max (deepseek_v4, glm5_next)");
+          throw HttpError(400, "reasoning_effort: xhigh|medium|low (qwen4_exp), xhigh|high|low|off (qwen4_moe) or low|high|max (deepseek_v4, glm5_next)");
         effort = e->as_string();
       }
       std::string text;
@@ -745,7 +746,7 @@ int main(int argc, char** argv) {
       else if (a == "--reasoning-effort") {
         S.effort = next();
         if (!valid_effort(S.effort))
-          throw std::invalid_argument("--reasoning-effort xhigh|medium|low (qwen4_exp) or low|high|max (deepseek_v4, glm5_next)");
+          throw std::invalid_argument("--reasoning-effort xhigh|medium|low (qwen4_exp), xhigh|high|low|off (qwen4_moe) or low|high|max (deepseek_v4, glm5_next)");
       }
       else if (a == "--quiet") S.quiet = true;
       else if (a == "-h" || a == "--help") {
@@ -771,7 +772,7 @@ int main(int argc, char** argv) {
     oo.verify_checksum = rf.verify;
     Suc1File f = Suc1File::open(path, oo);
     S.arch = f.directory()["architecture"];
-    const std::string tp = rf.tokenizer_path.empty() ? resolve_tokenizer_path(f.tokenizer_id()) : rf.tokenizer_path;
+    const std::string tp = rf.tokenizer_path.empty() ? resolve_tokenizer_path(f.tokenizer_id(), path) : rf.tokenizer_path;
     Tokenizer tok = Tokenizer::from_file(tp);
     S.tok = &tok;
     Tuning tu;
@@ -813,13 +814,22 @@ int main(int argc, char** argv) {
       // one (decode-step bits) with --prefill exact; --prefill token: decode steps
       qo.layer_prefill = rf.batch_prefill;
       qo.exact_prefill = rf.exact_prefill;
-      qo.chunk = suc::service_prefill_chunk(qc.dense ? "qwen3_5" : "qwen4_exp", rf.max_ctx, rf.chunk_given ? rf.chunk : 0, rf.exact_prefill || prefill_exact_env(), rf.batch_prefill, bool(xs));
+      // a file with a qualified chunk (suc/prefill.hpp kQualifiedChunks, keyed by the footer SHA-256) uses it unless
+      // --chunk is given
+      const std::string footer_hex = to_hex(f.footer().sha256.data(), f.footer().sha256.size());
+      qo.chunk = suc::service_prefill_chunk_for_file(qc.family, rf.max_ctx, footer_hex, f.file_size(), rf.chunk_given ? rf.chunk : 0,
+                                                     rf.exact_prefill || prefill_exact_env(), rf.batch_prefill, bool(xs));
+      const std::size_t qualified = suc::qualified_chunk(footer_hex, f.file_size());
+      std::fprintf(stderr, "suc1-server: prefill chunk %zu (%s)\n", adaptive_history ? std::size_t(1024) : qo.chunk,
+                   adaptive_history ? "adaptive history prefill" : rf.chunk_given ? "--chunk"
+                   : qualified && rf.batch_prefill && !(rf.exact_prefill || prefill_exact_env()) ? "qualified for this file"
+                   : "service default");
       if(adaptive_history) qo.chunk=1024; // Buffer capacity; wrapper controls actual rows.
       qo.expert_stream = xs.get();
       engine = std::make_unique<StepEngine<Qwen4Model, Qwen4Options>>(ctx, mf, qo);
       S.stop_ids.push_back(qc.eos);
       S.vocab = qc.vocab;
-      family = "qwen4_exp";
+      family = qc.family;
     } else if (is_glm) {
       if (xs && rf.mixed_rows == ExpertStack::Rows::All)
         throw std::invalid_argument("--expert-budget with --mixed-experts all: streamed stacks run routed rows only");
@@ -831,7 +841,14 @@ int main(int argc, char** argv) {
       // steps (streamed: row-exact layer-major chunks of 64), as before 2026-10-10
       go.layer_prefill = rf.batch_prefill;
       go.exact_prefill = rf.exact_prefill;
-      go.chunk = suc::service_prefill_chunk("glm5_next", rf.max_ctx, rf.chunk_given ? rf.chunk : 0, rf.exact_prefill || prefill_exact_env(), rf.batch_prefill, bool(xs));
+      const std::string footer_hex = to_hex(f.footer().sha256.data(), f.footer().sha256.size());
+      go.chunk = suc::service_prefill_chunk_for_file("glm5_next", rf.max_ctx, footer_hex, f.file_size(), rf.chunk_given ? rf.chunk : 0,
+                                                     rf.exact_prefill || prefill_exact_env(), rf.batch_prefill, bool(xs));
+      const std::size_t qualified = suc::qualified_chunk(footer_hex, f.file_size());
+      std::fprintf(stderr, "suc1-server: prefill chunk %zu (%s)\n", adaptive_history ? std::size_t(1024) : go.chunk,
+                   adaptive_history ? "adaptive history prefill" : rf.chunk_given ? "--chunk"
+                   : qualified && rf.batch_prefill && !(rf.exact_prefill || prefill_exact_env()) ? "qualified for this file"
+                   : "service default");
       go.mixed_rows = rf.mixed_rows;
       if(adaptive_history) go.chunk=1024; // Buffer capacity; wrapper controls actual rows.
       go.expert_stream = xs.get();
@@ -851,7 +868,14 @@ int main(int argc, char** argv) {
       // as qwen4_exp: fast batched chunks by default, row-exact with --prefill exact, decode steps with token
       dopt.layer_prefill = rf.batch_prefill;
       dopt.exact_prefill = rf.exact_prefill;
-      dopt.chunk = suc::service_prefill_chunk("deepseek_v4", rf.max_ctx, rf.chunk_given ? rf.chunk : 0, rf.exact_prefill || prefill_exact_env(), rf.batch_prefill, bool(xs));
+      const std::string footer_hex = to_hex(f.footer().sha256.data(), f.footer().sha256.size());
+      dopt.chunk = suc::service_prefill_chunk_for_file("deepseek_v4", rf.max_ctx, footer_hex, f.file_size(), rf.chunk_given ? rf.chunk : 0,
+                                                     rf.exact_prefill || prefill_exact_env(), rf.batch_prefill, bool(xs));
+      const std::size_t qualified = suc::qualified_chunk(footer_hex, f.file_size());
+      std::fprintf(stderr, "suc1-server: prefill chunk %zu (%s)\n", adaptive_history ? std::size_t(1024) : dopt.chunk,
+                   adaptive_history ? "adaptive history prefill" : rf.chunk_given ? "--chunk"
+                   : qualified && rf.batch_prefill && !(rf.exact_prefill || prefill_exact_env()) ? "qualified for this file"
+                   : "service default");
       dopt.mixed_rows = rf.mixed_rows;
       if(adaptive_history) dopt.chunk=1024; // Buffer capacity; wrapper controls actual rows.
       dopt.expert_stream = xs.get();
@@ -871,9 +895,14 @@ int main(int argc, char** argv) {
       mo.mlx_gemv = rf.mlx_gemv;
       mo.sdpa_2pass = rf.sdpa_2pass;
       mo.fuse_swiglu = rf.fuse_swiglu;
-      mo.chunk = rf.chunk;
+      // a file with a qualified chunk (suc/prefill.hpp kQualifiedChunks) uses it for batched prefill unless --chunk is given
+      const std::string footer_hex = to_hex(f.footer().sha256.data(), f.footer().sha256.size());
+      const std::size_t qualified = suc::qualified_chunk(footer_hex, f.file_size());
+      mo.chunk = qualified && !rf.chunk_given && rf.batch_prefill ? qualified : rf.chunk;
+      std::fprintf(stderr, "suc1-server: prefill chunk %zu (%s)\n", mo.chunk,
+                   rf.chunk_given ? "--chunk" : qualified && rf.batch_prefill ? "qualified for this file" : "service default");
       mo.expert_stream = xs.get();
-      std::size_t chunk = rf.chunk;   // streamed experts: prefill chunks whose distinct experts fit the slots
+      std::size_t chunk = mo.chunk;   // streamed experts: prefill chunks whose distinct experts fit the slots
       if (xs && cfg.top_k) chunk = std::max<std::size_t>(1, std::min(chunk, xs->min_max_distinct() / cfg.top_k));
       engine = std::make_unique<DenseEngine>(ctx, mf, mo, rf.batch_prefill, chunk, rf.sync_decode ? 0 : rf.depth);
       if (const Json* e = S.arch.find("eos_token_id")) {

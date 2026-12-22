@@ -57,12 +57,26 @@ enum MCPJobTools {
         let seconds=try CommandJobTools.integer(action.arguments["wait_seconds"],default:30,range:0...60,name:"wait_seconds")
         if action.name=="mcp_cancel" {job.task?.cancel();try await wait(job,seconds:2)}
         else if action.name=="mcp_wait" {try await wait(job,seconds:seconds)}
+        if action.arguments["result_offset"] != nil || action.arguments["result_limit"] != nil {
+            let offset=try CommandJobTools.integer(action.arguments["result_offset"],default:0,range:0...Int.max,name:"result_offset")
+            let limit=try CommandJobTools.integer(action.arguments["result_limit"],default:1000,range:1...1000,name:"result_limit")
+            let field=job.result != nil ? "result":"error",text=job.result ?? job.error ?? ""
+            let scalars=Array(text.unicodeScalars)
+            guard offset<=scalars.count else{throw MCPConnection.failure("result_offset oltre la fine del risultato MCP.")}
+            let page=String(String.UnicodeScalarView(scalars.dropFirst(offset).prefix(limit)))
+            let next=offset+page.unicodeScalars.count
+            var value:[String:Any]=["job_id":job.id.uuidString,"state":job.state,field:page,"result_paged":true,"result_offset":offset,"result_total_scalars":scalars.count,"result_offset_unit":"unicode_scalars"]
+            if next<scalars.count {value["next_result_offset"]=next}
+            if !job.running {job.delivered=true}
+            return String(decoding:try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]),as:UTF8.self)
+        }
         return read(job)
     }
 }
 extension StudioStore {
     func mcpJobFinished(_ job:MCPJob) {
         objectWillChange.send()
+        if mcpConnections[job.serverID]?.blockedToolMessage != nil {mcpStatus[job.serverID]=L("Sospeso · cleanup del provider richiesto")}
         mutateSession(job.sessionID){s in
             if let index=s.actions?.firstIndex(where:{$0.id==job.recordID && $0.state=="running"}) {
                 s.actions?[index].state=job.state=="completed" ? "completed":job.state=="cancelled" ? "cancelled":"error"

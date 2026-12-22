@@ -70,10 +70,12 @@ extension StudioStore {
     }
     func removeMCP(_ id: UUID) { disconnectMCP(id); archive.settings.mcpServers?.removeAll { $0.id == id }; MCPSecrets.remove(id); scheduleSave() }
     func runMCP(_ tool: MCPTool, argumentsJSON: String, sessionID: UUID) async throws {
-        guard !mcpRuns.contains(sessionID), let session = archive.sessions.first(where: { $0.id == sessionID }), (session.draftAttachments ?? []).count < AttachmentReader.maxFiles else { throw MCPConnection.failure("Attendi la chiamata corrente o libera uno spazio tra gli allegati.") }
+        guard !sessionTurnBusy(sessionID) else { throw MCPConnection.failure("Attendi la fine del turno corrente prima di avviare uno strumento MCP manuale.") }
+        guard let session = archive.sessions.first(where: { $0.id == sessionID }), (session.draftAttachments ?? []).count < AttachmentReader.maxFiles else { throw MCPConnection.failure("Attendi la chiamata corrente o libera uno spazio tra gli allegati.") }
         guard !attachmentLoads.contains(sessionID) else { throw MCPConnection.failure("Attendi l’importazione degli allegati.") }
         guard let client = mcpConnections[tool.serverID], mcpTools.contains(where: { $0.id == tool.id }), archive.settings.mcpServers?.contains(where: { $0.id == tool.serverID && $0.enabled }) == true else { throw MCPConnection.failure("MCP non attivo. Riconnettilo nei Settings.") }
         guard argumentsJSON.utf8.count <= 64 * 1024, let arguments = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else { throw MCPConnection.failure("Gli argomenti devono essere un oggetto JSON (massimo 64 KiB).") }
+        // MainActor admission and reservation stay synchronous through job start.
         mcpRuns.insert(sessionID); defer { mcpRuns.remove(sessionID); scheduleChatQueue(sessionID) }
         let logID=UUID().uuidString;operationJournal.update(id:logID,title:"MCP · "+tool.serverName+" / "+tool.name,state:"In corso",sessionID:sessionID)
         var logSuccess=false

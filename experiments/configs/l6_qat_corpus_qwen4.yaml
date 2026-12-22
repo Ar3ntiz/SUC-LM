@@ -1,0 +1,14 @@
+# LittleBit L6 QAT corpus v1 for Qwen4 (docs/littlebit_qat_corpus.md): same sources, mix v3, 50 M tokens of 2048-token
+# rows, 32-gram-disjoint from every partition / evaluation set, cut with the Qwen4 tokenizer (`tokenizer-compat/`, the
+# fast-tokenizer copy whose ids equal the reference tiktoken encoding, docs/arch/qwen4_moe.md §8). CPU only; 8 workers
+# (run niced beside GPU jobs).
+name: l6_qat_corpus_v1_qwen4
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Users/username/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat
+qat_corpus:
+  target_tokens: 50000000
+  seq_len: 2048
+  mix: v3
+  workers: 8

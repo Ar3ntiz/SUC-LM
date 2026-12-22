@@ -1,0 +1,14 @@
+# QAT corpus v2 (sources / mix as l2_qat_corpus_v2_qwen4) with the DeepSeek-V4-Flash tokenizer, for the block-streamed scales-only
+# KD of the published DeepSeek-V4-Flash tcq SUC1 file (tcqs_ds4_scales). 4 M tokens (the run uses ~1-2 M of the 2k rows) + the
+# held-out per-domain eval set. CPU only: suc build-qat-corpus experiments/configs/tcqs_qat_corpus_v2_ds4.yaml
+name: tcqs_qat_corpus_v2_ds4
+model:
+  id: deepseek-ai/DeepSeek-V4-Flash-0731
+  revision: 7872f01b1d1fe23eabc4c98b48bffcef5a386062
+  local_path: /Volumes/models/LLM/Models/hf-hub/models--deepseek-ai--DeepSeek-V4-Flash-0731/snapshots/7872f01b1d1fe23eabc4c98b48bffcef5a386062
+qat_corpus:
+  sources: v2
+  mix: qat_v2
+  target_tokens: 4000000
+  workers: 8
+seed: 12345

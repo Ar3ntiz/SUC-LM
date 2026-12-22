@@ -1,0 +1,45 @@
+# Scales-only KD e2e on the mixed Qwen4-35B-A3B TCQ file tcq22_e8 (owner-approved via root 2026-12-17): same recipe as
+# l6t_qwen4_tcq20_scales (C++ KL 0.294 -> 0.252, 90 steps). Student = compress_qwen4_35b_a3b_tcq22_e8 (qwen4-moe-cpp;
+# sensitivity-allocated TCQ at ~2.25 bpw: per-tensor k 1.5 / 2 / 3, L 12, k 2 / 3 with an int8 column residual; each
+# expert stack one rate; embedding / LM head affine 8-bit g64; shared experts / some attention VQ; C++ KL 0.2398,
+# top-1 0.821, 22.24 GB) via scripts/suc1_to_qat_init.py: tcq tensors train their fp16 row scales only, VQ / affine
+# tensors (embedding / LM head included) FROZEN at their decoded weights, n-gram tables and raw tensors from the
+# checkpoint. Data / teacher / KL rows / lr / hidden weight / 4096-token windows as the tcq20 run; 90 steps, held-out
+# eval every 30. Exported with scripts/qat_tcq_scales_to_suc1.py into the base file layout (only row scales change).
+name: l6t_qwen4_tcq22e8_scales
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Users/username/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+  role: target
+qat:
+  codec: {kind: tcq, k: 2, code: 3inst, V: 2, L: 12, rotate_out: false}
+  roles: [attn_q, attn_k, attn_v, attn_o, linattn_qkv, linattn_z, linattn_out, shared_expert_gate, shared_expert_up,
+          shared_expert_down, ple_key, ple_value, expert_gate, expert_up, expert_down]
+  corpus_dir: /Users/username/Projects/SUC-LM-lb-corpus-v2/experiments/artifacts/qat_corpus/l2_qat_corpus_v2_qwen4/len2048
+  corpus_rows: 590
+  kl_corpus_dir: /Users/username/Projects/SUC-LM-lb-l6/experiments/artifacts/qat_corpus/l6_qat_corpus_v1_qwen4
+  kl_offset: 516
+  targets_dir: /Users/username/Projects/SUC-LM-lb-l6/experiments/artifacts/qat_work/l6_qwen4_v2a/targets
+  e2e_extra:
+    - {corpus_dir: /Users/username/Projects/SUC-LM-lb-corpus-v2/experiments/artifacts/qat_corpus/l2_qat_corpus_v2_qwen4/len16384, rows: 14, window: 4096,
+       targets_dir: /Users/username/Projects/SUC-LM-lb-l6/experiments/artifacts/qat_work/l6_qwen4_v2a/targets_x0}
+    - {corpus_dir: /Users/username/Projects/SUC-LM-lb-corpus-v2/experiments/artifacts/qat_corpus/l2_qat_corpus_v2_qwen4/len32768, rows: 2, window: 4096,
+       targets_dir: /Users/username/Projects/SUC-LM-lb-l6/experiments/artifacts/qat_work/l6_qwen4_v2a/targets_x1}
+  work_dir: experiments/artifacts/qat_work
+  stages: [e2e]
+  init_blocks: experiments/artifacts/qat_work/l6t_qwen4_tcq22e8_init
+  keep_work: true
+  e2e_teacher: targets
+  targets_top_k: 256
+  targets_hidden_blocks: [9, 19, 29, 39]
+  engine: {group_size: 1, epochs: 1, micro_batch: 1, grad_accum: 4, lr: 1.0e-4, grad_checkpoint: false, eval_rows: 4,
+           log_every: 4, ckpt_minutes: 20, e2e_steps: 90, e2e_lr: 3.0e-4, e2e_hidden_weight: 1, e2e_micro_batch: 4,
+           e2e_grad_accum: 1, warmup_frac: 0.03, e2e_grad_checkpoint: true, e2e_eval_every: 30}
+  eval_fp: false
+  eval_untrained: false
+  ppl_max_tokens: 65568                # 32 windows x 2049 = the documented BF16 reference 7.644 (65 536 scored tokens)
+  kl_sequences: 16
+  kl_tokens: 512

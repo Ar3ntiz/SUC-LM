@@ -194,8 +194,9 @@ class Ctx:
 
     @property
     def tokenizer_id(self) -> str:
+        from suc.models.streaming import tokenizer_dir
         tid = f"{self.cfg.model.id}@{self.revision}"
-        tj = self.model_dir / "tokenizer.json"
+        tj = (tokenizer_dir(self.model_dir) or self.model_dir) / "tokenizer.json"   # Qwen4: tokenizer-compat/"
         return tid + (f";tokenizer.json:sha256:{sha256_file(tj)}" if tj.exists() else "")
 
 

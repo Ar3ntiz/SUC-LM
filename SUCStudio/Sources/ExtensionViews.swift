@@ -127,7 +127,7 @@ struct MCPToolSheet: View {
                 TextEditor(text: $arguments).font(StudioTypography.ui(.body, design: .monospaced)).frame(height: 150).disabled(working)
                 Text(L("Il risultato viene aggiunto agli allegati di questa chat. Premi poi Invio per farlo leggere al modello.")).font(StudioTypography.ui(.caption)).foregroundStyle(.secondary)
             }
-            if let error { ScrollView { Text(error).foregroundStyle(.red).textSelection(.enabled) }.frame(maxHeight: 100) }
+            if let error { ScrollView { Text(LT(error)).foregroundStyle(.red).textSelection(.enabled) }.frame(maxHeight: 100) }
             HStack { if working { ProgressView().controlSize(.small); Text(L("Esecuzione…")) }; Spacer(); Button(L("Chiudi")) { dismiss() }.disabled(working); Button(L("Esegui e allega risultato")) {
                 guard let tool = selected else { return }; working = true; error = nil
                 Task { do { try await store.runMCP(tool, argumentsJSON: arguments, sessionID: sessionID); dismiss() } catch { self.error = error.localizedDescription }; working = false }

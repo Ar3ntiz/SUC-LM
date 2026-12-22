@@ -1,0 +1,26 @@
+# Fixed held-out qualification (docs/optimization/CHUNK_QUALIFICATION_ALL_MODELS_GATE.md); do not tune on these answers.
+# Same protocol as eval_chunk_qual_qwen4_*.yaml / eval_efficiency_q38_chunks.yaml: suite_hard20, greedy, paired service
+# default chunk (64) vs 1024 on the same frozen binary and file, experts resident.
+name: eval_chunk_qual_qwen38_27b_side8
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen3.8-27B
+  revision: 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
+  role: target
+suite: experiments/eval/suite_hard20.json
+systems:
+  - name: chunk64_reference
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_27b_side8/container/Qwen3.8_27b_side8/Qwen3.8_27B_side8.suc1
+    cpp_build: ~/suc-local/cpp-build-eam-qual
+    cpp_args: ["--chunk", "64"]
+  - name: chunk1024_candidate
+    kind: suc1_cpp
+    file: /Users/username/Projects/SUC-LM/experiments/artifacts/compress/compress_qwen3.8_27b_side8/container/Qwen3.8_27b_side8/Qwen3.8_27B_side8.suc1
+    cpp_build: ~/suc-local/cpp-build-eam-qual
+    cpp_args: ["--chunk", "1024"]
+reference: chunk64_reference
+think_reply_reserve: 256
+teacher_forced_positions: 0
+compare_to: null

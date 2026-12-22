@@ -52,7 +52,7 @@ extension StudioStore {
            let payload=try? JSONSerialization.jsonObject(with:Data(record.result.utf8)) as? [String:Any],payload["job_id"] != nil {
             notice=L("Chiamata MCP terminata con errore. Apri il registro azioni per i dettagli.")
         }
-        if record.state != "completed" && record.state != "running" { actionNotice(sessionID,"**\(record.state == "denied" ? "Azione rifiutata" : record.state == "cancelled" ? "Azione interrotta" : "Errore nell’azione") · \(record.name)**\n\n\(notice)") }
+        if record.state != "completed" && record.state != "running" { actionNotice(sessionID,"**\(record.state == "blocked" ? L("Operazione sospesa") : record.state == "denied" ? "Azione rifiutata" : record.state == "cancelled" ? "Azione interrotta" : "Errore nell’azione") · \(record.name)**\n\n\(notice)") }
     }
     func finishAgentReport(_ sessionID:UUID,reason:String?=nil) {
         actionLoopGuard.reset(sessionID)

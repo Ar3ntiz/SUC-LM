@@ -35,12 +35,13 @@ ALIGNMENT = 64
 HEADER_SIZE = FOOTER_SIZE = 64
 CHECKSUM_SHA256 = 1
 LAYOUT = "rows_u32le_bitstream"           # packed index layout (suc.quant.packing)
-FLAG_CODEBOOKS, FLAG_RESIDUAL, FLAG_ROTATION = 1, 2, 4
-_KNOWN_FLAGS = FLAG_CODEBOOKS | FLAG_RESIDUAL | FLAG_ROTATION
+FLAG_CODEBOOKS, FLAG_RESIDUAL, FLAG_ROTATION, FLAG_LOWRANK_BINARY = 1, 2, 4, 8
+_KNOWN_FLAGS = FLAG_CODEBOOKS | FLAG_RESIDUAL | FLAG_ROTATION | FLAG_LOWRANK_BINARY
 _HEADER = struct.Struct("<4sIQQQQQQQ")     # magic, version, flags, n_tensors, n_codebooks, dir off/size, payload off, footer off
 _FOOTER = struct.Struct("<4sIQ32s16x")    # magic, checksum algorithm, footer offset, sha256, reserved
 SECTIONS = ("codebooks", "indices", "scales", "residual", "raw")
-_CODEC_KINDS = ("bf16", "affine", "scalar", "vq", "additive", "mxfp4", "tcq")
+_CODEC_KINDS = ("bf16", "affine", "scalar", "vq", "additive", "mxfp4", "tcq", "lrb")
+_LRB_SIGNS = ("u_sign", "vt_sign")         # lrb sign words: stored as the u32 execution layout (format.md §5.6)
 LAYOUT_MXFP4 = "mxfp4_u8_nibbles"         # native MXFP4: checkpoint bytes, two E2M1 codes per byte (low nibble first)
 _E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], np.float32)
 
@@ -130,7 +131,7 @@ def _part_of(key: str) -> str:
     if key.startswith("res_"):
         return "residual"
     k = key.removeprefix("base.")
-    return "indices" if k in ("indices", "codes", "chunks") else "raw" if k == "weight" else "scales"
+    return "indices" if k in ("indices", "codes", "chunks") + _LRB_SIGNS else "raw" if k == "weight" else "scales"
 
 
 def _array_item(key: str, a: mx.array, bits: int | None) -> _Item:
@@ -170,16 +171,21 @@ def _describe(name: str, t: Encoded | mx.array) -> tuple[dict, list[_Item], list
     residual = isinstance(t, _ResidualEncoded)
     bp = p["base"] if residual else p
     rep = p["base_codec"] if residual else t.codec
+    if rep.startswith("lrb_"):             # low-rank binary: the codec name carries its size / variant (lrb_b1_p2_itq50)
+        rep = "lrb"
+        if residual:
+            raise ValueError(f"{name}: a residual over an lrb base has no SUC1 representation")
     if rep not in _CODEC_KINDS:
         raise ValueError(f"{name}: unknown codec {rep!r}")
     if rep == "tcq" and bp.get("code") not in ("1mad", "3inst", "pair3"):
         raise ValueError(f"{name}: tcq code {bp.get('code')!r} is not a SUC1 representation (compute codes only)")
     block = {"affine": bp.get("group_size"), "scalar": 1, "vq": bp.get("block_size"),
-             "additive": bp.get("block_size"), "mxfp4": bp.get("group_size"), "tcq": bp.get("T")}.get(rep)
-    rotation = _rotation_label(bp)
+             "additive": bp.get("block_size"), "mxfp4": bp.get("group_size"), "tcq": bp.get("T"),
+             "lrb": bp.get("rank")}.get(rep)
+    rotation = ("in" if bp.get("rotate_in") else "none") if rep == "lrb" else _rotation_label(bp)
     d = {"name": name, "shape": list(t.shape), "layout": LAYOUT_MXFP4 if rep == "mxfp4" else LAYOUT,
          "representation_type": rep, "codec": t.codec,
-         "params": p, "block_size": block, "index_bits": bp.get("index_bits"),
+         "params": p, "block_size": block, "index_bits": 1 if rep == "lrb" else bp.get("index_bits"),
          "residual_type": (f"{'columns' if p.get('structure') == 'columns' else 'sparse'}_{p['value_dtype']}"
                            if residual else "none"), "rotation": rotation,
          "codebook_key": None, "logical_size": int(t.shape[0] * t.shape[1])}
@@ -192,6 +198,13 @@ def _describe(name: str, t: Encoded | mx.array) -> tuple[dict, list[_Item], list
         else:
             items.append(_array_item(key, a, _index_bits_for(key, p)))
     return d, items, cbs
+
+
+def _tensor_flags(d: dict, ids: list) -> int:
+    """global_flags bits contributed by one tensor descriptor (format.md §3)."""
+    return (FLAG_CODEBOOKS if ids else 0) | (FLAG_RESIDUAL if d["residual_type"] != "none" else 0) \
+        | (FLAG_ROTATION if d["rotation"] != "none" else 0) \
+        | (FLAG_LOWRANK_BINARY if d["representation_type"] == "lrb" else 0)
 
 
 @dataclass
@@ -269,8 +282,7 @@ def write_suc1(path: str | Path, *, architecture: dict, tokenizer_id: str,
                                       {"id": cb_ids[key], **fields, "sha256": key}))
             ids.append(cb_ids[key])
         d["codebook_ids"], d["codebook_id"] = ids, (ids[0] if ids else None)
-        flags |= (FLAG_CODEBOOKS if ids else 0) | (FLAG_RESIDUAL if d["residual_type"] != "none" else 0) \
-            | (FLAG_ROTATION if d["rotation"] != "none" else 0)
+        flags |= _tensor_flags(d, ids)
         d["arrays"] = [it.record for it in items]
         d["compressed_size"] = sum(it.nbytes for it in items)
         for it in items:
@@ -378,8 +390,7 @@ def write_suc1_streamed(path: str | Path, *, architecture: dict, tokenizer_id: s
                     place("codebooks", rec, data, len(data))
                 ids.append(cb_ids[key])
             d["codebook_ids"], d["codebook_id"] = ids, (ids[0] if ids else None)
-            flags |= (FLAG_CODEBOOKS if ids else 0) | (FLAG_RESIDUAL if d["residual_type"] != "none" else 0) \
-                | (FLAG_ROTATION if d["rotation"] != "none" else 0)
+            flags |= _tensor_flags(d, ids)
             d["arrays"] = [it.record for it in items]
             d["compressed_size"] = sum(it.nbytes for it in items)
             for it in items:
@@ -713,6 +724,8 @@ def _decode_base(rep: str, p: dict, shape: tuple[int, int], a: dict[str, np.ndar
         gs = p["group_size"]
         q = a["indices"].astype(np.float32).reshape(out, inn // gs, gs)
         return (q * a["scales"].astype(np.float32)[..., None] + a["biases"].astype(np.float32)[..., None]).reshape(out, inn)
+    if rep == "lrb":
+        return _decode_lrb(p, shape, a)
     s = a["row_scales"].astype(np.float32)
     if rep == "tcq":
         return _decode_tcq(p, shape, a["chunks"], s)
@@ -788,3 +801,27 @@ def _decode_tcq(p: dict, shape: tuple[int, int], chunks: np.ndarray, s: np.ndarr
     if rin:
         return np.array(rht_inverse(mx.array(x), p["seed_in"]))
     return np.array(rht_inverse(mx.array(x).T, p["seed_out"]).T)
+
+
+# lrb reference decode (docs/format.md §5.6): independent of suc.quant.lowrank_binary except for the shared Hadamard
+# primitive. Each path's product is accumulated in float64 (exact up to the double rounding of a sum of r terms) and
+# the sum over paths is rounded once to float32, so it equals the codec's float32 decode (decode_lrb, MLX matmul) to
+# float32 rounding / summation order, not bit for bit.
+def _lrb_signs(words: np.ndarray, n: int) -> np.ndarray:
+    """(..., rows, w) u32 sign words -> (..., rows, n) float64 in {-1, +1} (bit 1 = +1)."""
+    b = np.unpackbits(np.ascontiguousarray(words.astype("<u4")).view(np.uint8), axis=-1, bitorder="little")
+    return b[..., :n].astype(np.float64) * 2.0 - 1.0
+
+
+def _decode_lrb(p: dict, shape: tuple[int, int], a: dict[str, np.ndarray]) -> np.ndarray:
+    out, inn = shape
+    r = int(p["rank"])
+    su, svt = _lrb_signs(a["u_sign"], r), _lrb_signs(a["vt_sign"], inn)        # (P, out, r), (P, r, in)
+    h, g, l = (a[k].astype(np.float64) for k in ("h", "g", "l"))
+    w = np.zeros((out, inn), np.float64)
+    for q in range(su.shape[0]):
+        w += (h[q][:, None] * su[q] * l[q][None, :]) @ (svt[q] * g[q][None, :])
+    w = w.astype(np.float32)
+    if p.get("rotate_in"):
+        return np.array(rht_inverse(mx.array(w), p["seed_in"]))
+    return w

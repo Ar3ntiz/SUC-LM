@@ -1,5 +1,5 @@
 // Web extraction scripts and browsing logic adapted from ds4 (https://github.com/antirez/ds4), MIT License, Copyright (c) 2026 The ds4.c authors.
-// Full licence text: licenses/ds4-MIT.txt. The five JavaScript scripts at the end of this file are byte-identical copies of ds4_web.c (commit 9139e2a).
+// Full licence text: licenses/ds4-MIT.txt. The extraction, readiness and scroll scripts retain the ds4_web.c implementation (commit 9139e2a).
 import AppKit
 import Foundation
 import WebKit
@@ -148,7 +148,8 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
 @MainActor final class WebBrowser: NSObject, WKNavigationDelegate, NSWindowDelegate {
     static let title="Browser SUC Studio"
     static let statusHeight: CGFloat=24
-    var searchEndpoint="https://www.google.com/search?q="
+    private static let googleSearchEndpoint="https://www.google.com/search?q="
+    var searchEndpoint=WebBrowser.googleSearchEndpoint
     private let makeDataStore: () -> WKWebsiteDataStore
     private var configuration: WKWebViewConfiguration?
     /// The hidden host panel (ordered in, off-screen, only while it holds a web view).
@@ -266,13 +267,13 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
         decisionHandler(["http","https","about","blob","data"].contains(scheme) ? .allow:.cancel)
     }
     private func pause(_ milliseconds:UInt64) async throws { try await Task.sleep(nanoseconds:milliseconds*1_000_000) }
-    private static func javaScript(_ webView:WKWebView,_ body:String) async throws -> String {
+    private static func javaScript(_ webView:WKWebView,_ body:String,arguments:[String:Any],world:WKContentWorld) async throws -> String {
         let box=ResumeOnce()
         return try await withTaskCancellationHandler(operation:{
             try await withCheckedThrowingContinuation { continuation in
                 box.set(continuation)
                 if Task.isCancelled { box.resume(.failure(CancellationError()));return }
-                webView.callAsyncJavaScript(body,arguments:[:],in:nil,in:.page) { result in
+                webView.callAsyncJavaScript(body,arguments:arguments,in:nil,in:world) { result in
                     switch result {
                     case .success(let value): box.resume(value is String ? .success(value as! String) : .failure(WebTools.failure("JavaScript evaluation did not return a string")))
                     case .failure: box.resume(.failure(WebTools.failure("JavaScript evaluation failed")))
@@ -281,10 +282,11 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
             }
         },onCancel:{ box.resume(.failure(CancellationError())) })
     }
-    /// One evaluation in the page world with ds4's 20 s timeout and result size cap.
-    func evaluate(_ webView:WKWebView,_ body:String) async throws -> String {
+    /// One main-frame evaluation with ds4's 20 s timeout and result size cap.
+    func evaluate(_ webView:WKWebView,_ body:String,arguments:[String:Any]=[:],world:WKContentWorld?=nil) async throws -> String {
+        let contentWorld = world ?? .page
         let value=try await withThrowingTaskGroup(of:String.self) { group in
-            group.addTask { @MainActor in try await Self.javaScript(webView,body) }
+            group.addTask { @MainActor in try await Self.javaScript(webView,body,arguments:arguments,world:contentWorld) }
             group.addTask { try await Task.sleep(nanoseconds:WebTools.evaluationTimeout);throw WebTools.failure("timeout") }
             defer{group.cancelAll()}
             return try await group.next()!
@@ -322,6 +324,7 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
     }
     /// One ds4 "tab": a new WKWebView per call, removed at the end together with the hidden host and the viewer.
     func run(tool:String,target:String="",sessionID:UUID?=nil,url:URL,extractor:String,scroll:Bool,log:@escaping @MainActor (String)->Void) async throws -> String {
+        let allowsGoogleConsent = searchEndpoint == Self.googleSearchEndpoint
         await acquire();defer{release()}
         releaseParked() // a new action replaces a pending verification page
         let webView=WKWebView(frame:NSRect(origin:.zero,size:WebTools.viewport),configuration:sharedConfiguration())
@@ -340,8 +343,13 @@ private final class FlippedView: NSView { override var isFlipped: Bool { true } 
             try await waitNavigatedReady(webView)
             if try await verificationRequired(webView) { park(webView);throw WebTools.failure(tool,WebTools.verificationMessage) }
             var clicked=""
-            setPhase(WebPhase.consent,webView)
-            do { clicked=try await evaluate(webView,"return "+WebTools.consentScript+";") } catch { try Task.checkCancellation() }
+            if tool == "web_search" || tool == "google_search" {
+                setPhase(WebPhase.consent,webView)
+                do {
+                    clicked=try await evaluate(webView,"return "+WebTools.consentScript+";",
+                        arguments:["searchURL":url.absoluteString,"googleConsent":allowsGoogleConsent],world:.defaultClient)
+                } catch { try Task.checkCancellation() }
+            }
             if !clicked.isEmpty {
                 log(clicked);try await pause(1500)
                 setPhase(WebPhase.loading,webView)
@@ -427,9 +435,30 @@ extension WebTools {
     static let probeScript=##"""
 location.href+'\n'+document.readyState+'\n'+((document.body&&document.body.innerText)||'').length
 """##
-    /// ds4 §4.2 Google cookie consent.
+    /// Evaluate in an isolated world so page scripts cannot replace the origin checks or DOM methods.
     static let consentScript=##"""
-(() => {const clean=s=>(s||'').replace(/\s+/g,' ').trim();const pats=[/accept all/i,/i agree/i,/agree/i,/accetta tutto/i,/tout accepter/i,/aceptar todo/i,/alle akzeptieren/i];const els=[...document.querySelectorAll('button,[role=button],input[type=submit],a')];for (const el of els){const t=clean(el.innerText||el.value||el.textContent);if(!t)continue; if(pats.some(p=>p.test(t))){el.click(); return 'clicked '+t;}}return '';})()
+(() => {
+    if (window !== window.top) return '';
+    const current = new URL(location.href), search = new URL(searchURL);
+    if (current.protocol !== 'https:' && current.protocol !== 'http:') return '';
+    const sameOrigin = current.protocol === search.protocol &&
+        current.hostname === search.hostname && current.port === search.port;
+    const googleRedirect = googleConsent === true && current.protocol === 'https:' &&
+        current.hostname === 'consent.google.com' && current.port === '';
+    if (!sameOrigin && !googleRedirect) return '';
+
+    const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+    const patterns = [/accept all/i, /i agree/i, /agree/i, /accetta tutto/i, /tout accepter/i, /aceptar todo/i, /alle akzeptieren/i];
+    for (const el of document.querySelectorAll('button,[role=button],input[type=submit]')) {
+        if (el.closest('a,[role=link]')) continue;
+        const text = clean(el.innerText || el.value || el.textContent);
+        if (text && patterns.some(pattern => pattern.test(text))) {
+            el.click();
+            return 'clicked ' + text;
+        }
+    }
+    return '';
+})()
 """##
     /// ds4 §4.3 search results extraction (web_search).
     static let searchScript=##"""

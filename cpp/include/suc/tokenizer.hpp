@@ -86,6 +86,11 @@ class Tokenizer {
 // (a non-hash revision such as "main" is looked up in refs/). When the id carries a sha256, the file's sha256 must
 // match. Throws TokenizerError with the searched path on any failure.
 std::string resolve_tokenizer_path(std::string_view tokenizer_id);
+// The tokenizer stored next to a SUC1 file: tokenizer.json, else <model name>-tokenizer.json, else the folder's only
+// *tokenizer*.json (configs excluded); "" when there is none or the choice is ambiguous.
+std::string sibling_tokenizer(const std::string& model_path);
+// As above, then, when that lookup fails, sibling_tokenizer(model_path) (its sha256 must match when the id has one).
+std::string resolve_tokenizer_path(std::string_view tokenizer_id, const std::string& model_path);
 
 namespace tok_detail {
 // Exposed for the unit tests.

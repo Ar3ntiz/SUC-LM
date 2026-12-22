@@ -129,6 +129,10 @@ class Ds4Model {
   std::vector<float> forward_rows(const std::vector<uint32_t>& tokens);
 
   uint64_t chunk_fetches() const;   // streamed expert fetches of batched-prefill chunks
+  // Optimistic streamed decode ($SUC_STREAM_OPTIMISTIC; suc/expert_stream.hpp OptimisticDecode): decode steps run that
+  // way, segment re-runs after a miss.
+  uint64_t optimistic_steps() const;
+  uint64_t optimistic_replays() const;
   std::vector<float> logits() const;          // (vocab) of the last step with logits
   // (layers + 1, hc · hidden + token channels) streams of the last step: the Python stream tensor (with the 3 base-64
   // token-id digit channels behind the streams when the model has hash-routed layers).

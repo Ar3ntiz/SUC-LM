@@ -1,4 +1,4 @@
-Source commit: 2b60debfc4df33cf62a5d34a99874bcf4281b5a6
+Source commit: 348c19a0059f4d0419240906ad2b509298e88f23
 Local export only; no remote push or existing public history overwrite.
 Machine paths/logins/LAN addresses are replaced with public examples.
 Internal progress is summarized; raw results and release binaries are excluded.

@@ -7,11 +7,102 @@ import WebKit
         for _ in 0..<900 {if condition(){return};try await Task.sleep(nanoseconds:50_000_000)}
         preconditionFailure("Timed out: "+label)
     }
+    @MainActor static func routineApprovalRecovery(_ root: URL) async throws {
+        let fixture = Process(), pipe = Pipe()
+        fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        fixture.arguments = [CommandLine.arguments[1]]
+        fixture.standardOutput = pipe
+        try fixture.run()
+        defer {
+            if fixture.isRunning { fixture.terminate() }
+            fixture.waitUntilExit()
+        }
+        let portText = String(decoding: pipe.fileHandleForReading.availableData, as: UTF8.self)
+        guard let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw MCPConnection.failure("INCONCLUSIVE TE03: fixture port unavailable")
+        }
+        var failures = [String]()
+        func checkRecovery(_ name: String, original: StudioRoutine, loaded: StudioRoutine, reloaded: StudioRoutine) {
+            print("TE03 recovery \(name): before=\(original.status), after=\(loaded.status), history=\(loaded.history.map(\.state)), enabled=\(loaded.enabled), nextRunPreserved=\(loaded.nextRun == original.nextRun)")
+            if loaded.status != "Interrotta al riavvio" || loaded.history.count != original.history.count + 1 ||
+                loaded.history.last?.state != "interrupted" || loaded.history.last?.detail.isEmpty != false ||
+                loaded.enabled != original.enabled || loaded.nextRun != original.nextRun ||
+                loaded.isRepeating != original.isRepeating || reloaded.status != loaded.status ||
+                reloaded.history.map(\.id) != loaded.history.map(\.id) {
+                failures.append(name)
+            }
+        }
+        func saveAndReload(_ archive: Archive, case name: String) async throws -> (StudioRoutine, StudioRoutine, StudioRoutine) {
+            let url = root.appendingPathComponent(name + ".json")
+            let disk = ArchiveDisk(url: url)
+            try await disk.save(archive)
+            let raw = try JSONDecoder().decode(Archive.self, from: Data(contentsOf: url))
+            let loaded = try ArchiveDisk.load(url)
+            try await disk.save(loaded)
+            let reloaded = try ArchiveDisk.load(url)
+            return (raw.settings.routines![0], loaded.settings.routines![0], reloaded.settings.routines![0])
+        }
+        for repeating in [false, true] {
+            let name = repeating ? "repeat" : "one-shot"
+            let store = StudioStore(storageURL: root.appendingPathComponent("live-" + name + ".json"))
+            store.schedulingEnabled = false
+            store.archive.settings.chatBackend = "remote"
+            store.archive.settings.remote = RemoteConfiguration(endpoint: "http://127.0.0.1:\(port)/v1", model: "routine-web")
+            let sessionID = store.selected!.id
+            store.mutateSelected { $0.approvalMode = "manual" }
+            let now = Date()
+            var routine = StudioRoutine()
+            routine.name = name; routine.prompt = "Cerca"; routine.sessionID = sessionID
+            routine.backend = "remote"; routine.enabled = true; routine.nextRun = now.addingTimeInterval(-1)
+            routine.repeatEnabled = repeating; routine.repeatCount = 15; routine.repeatUnit = "minutes"
+            try store.saveRoutine(routine)
+            defer { store.stopAgent(sessionID) }
+            store.schedulingEnabled = true
+            store.tickRoutines(now: now)
+            store.schedulingEnabled = false
+            let runningArchive = store.archive
+            let running = runningArchive.settings.routines![0]
+            guard running.status == "In esecuzione", running.enabled == repeating,
+                  !repeating || running.nextRun > now else {
+                throw MCPConnection.failure("INCONCLUSIVE TE03: routine was not dispatched and advanced")
+            }
+            for _ in 0..<400 where store.approvals.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+            guard let item = store.approvals.first, item.sessionID == sessionID, item.action.name == "web_search",
+                  store.approvals.count == 1, store.approvalWaiters[item.id] != nil,
+                  store.activeRoutines[routine.id] == sessionID, store.agentRuns.contains(sessionID),
+                  store.archive.settings.routines![0].status == "Attende approvazione nella chat",
+                  store.webBrowser == nil else {
+                throw MCPConnection.failure("INCONCLUSIVE TE03: manual approval was not admitted before browser dispatch")
+            }
+            let waitingArchive = store.archive
+            store.resolveApproval(item.id, allowed: false)
+            for _ in 0..<400 where store.agentRuns.contains(sessionID) { try await Task.sleep(nanoseconds: 10_000_000) }
+            store.tickRoutines(now: now)
+            guard store.approvals.isEmpty, store.approvalWaiters.isEmpty, store.activeRoutines.isEmpty,
+                  store.archive.settings.routines![0].history.last?.state == "error" else {
+                throw MCPConnection.failure("INCONCLUSIVE TE03: live manual rejection did not clean up")
+            }
+            if !repeating {
+                let legacy = try await saveAndReload(runningArchive, case: "legacy-running")
+                checkRecovery("legacy-running", original: legacy.0, loaded: legacy.1, reloaded: legacy.2)
+            }
+            let waiting = try await saveAndReload(waitingArchive, case: name)
+            checkRecovery(name, original: waiting.0, loaded: waiting.1, reloaded: waiting.2)
+        }
+        fflush(stdout)
+        guard failures.isEmpty else { throw MCPConnection.failure("TE03 RED: routine recovery mismatch for " + failures.joined(separator: ", ")) }
+        print("PASS TE03 routine approval recovery: one-shot, repeat and legacy running")
+    }
+
     @MainActor static func main() async throws {
         _ = NSApplication.shared; NSApp.setActivationPolicy(.accessory)
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         defer{try? FileManager.default.removeItem(at:root)}
+        if ProcessInfo.processInfo.environment["SUC_TEST_TE03_RECOVERY_ONLY"] == "1" {
+            try await routineApprovalRecovery(root)
+            return
+        }
         if let path=ProcessInfo.processInfo.environment["SUC_TRANSCRIPT_ARCHIVE_TEST"],let title=ProcessInfo.processInfo.environment["SUC_TRANSCRIPT_TITLE"] {
             let original=try Data(contentsOf:URL(fileURLWithPath:path))
             let archive=try JSONDecoder().decode(Archive.self,from:original)
@@ -192,6 +283,16 @@ import WebKit
         precondition(store.activeSkillInstructions[mcpSession]==nil)
         precondition(store.selected!.messages.contains{$0.kind=="tool_result" && $0.text.utf8.count>MCPConnection.maxResultBytes})
         precondition(store.selected!.actions?.map(\.name)==["mcp_list","mcp_schema","mcp_call"])
+        let originalMCP = String(repeating:"x",count:4 * 1024 * 1024)
+        let retainedMCP = store.mcpJobs.jobs.first{$0.sessionID==mcpSession}!
+        precondition(retainedMCP.state=="completed" && retainedMCP.result==originalMCP)
+        let savedMCP = try JSONDecoder().decode(ChatSession.self,from:JSONEncoder().encode(store.selected!))
+        precondition(savedMCP.messages.contains{$0.kind=="tool_result" && $0.text.contains(originalMCP)})
+        precondition(savedMCP.actions!.last!.result.contains(originalMCP))
+        let fragment = try await store.mcpJobs.manage(WorkspaceAction(name:"mcp_status",arguments:["job_id":retainedMCP.id.uuidString,"result_offset":"1000","result_limit":"1000"]),session:mcpSession)
+        let fragmentJSON = try JSONSerialization.jsonObject(with:Data(fragment.utf8)) as! [String:Any]
+        precondition(fragmentJSON["result"] as? String==String(repeating:"x",count:1000))
+        precondition(store.mcpJobs.jobs.filter{$0.sessionID==mcpSession}.count==1 && store.selected!.actions?.count==3)
         store.mcpTools=[];store.mcpConnections.removeValue(forKey:config.id);store.archive.settings.mcpServers=[]
         print("Explicit skill + lazy MCP discovery/schema/call passed: bounded system prompt, skill retained, real fixture tool result, approval only for execution.")
 
