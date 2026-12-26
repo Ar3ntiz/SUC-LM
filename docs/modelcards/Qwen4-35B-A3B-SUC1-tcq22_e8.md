@@ -59,6 +59,7 @@ Answer-level evaluation, 120 graded questions (20 per subset), greedy:
 |---|---:|---:|---:|---:|---:|---:|---:|
 | SUC1 tcq22_e8 (chunk 1024) | 98/120 | 18 | 12 | 12 | 19 | 20 | 17 |
 | SUC1 side8 (chunk 64) | 105/120 | 18 | 16 | 12 | 19 | 20 | 20 |
+| MLX 4-bit (LM Studio) | 102/120 | 17 | 15 | 12 | 20 | 18 | 20 |
 
 The original BF16 model was not run on this suite.
 
@@ -81,7 +82,7 @@ Batched prompt prefill is not bit-identical to token-by-token prefill (small, me
 Requires an Apple Silicon Mac and the SUC C++ runtime (build: `cpp/build.sh ~/suc-local/cpp-build` in the SUC repository).
 
 ```bash
-hf download Ar3ntiz/qwen4_35b_a3b_tcq22_e8 --local-dir ~/Models/Qwen4-35B-A3B-SUC1-tcq22_e8
+hf download Ar3ntiz/qwen4_35b_a3b_side8 qwen4_35b_a3b_tcq22_e8_trained.suc1 tokenizer.json --local-dir ~/Models/Qwen4-35B-A3B-SUC1-tcq22_e8
 ~/suc-local/cpp-build/suc1-generate ~/Models/Qwen4-35B-A3B-SUC1-tcq22_e8/qwen4_35b_a3b_tcq22_e8_trained.suc1 \
     --tokenizer ~/Models/Qwen4-35B-A3B-SUC1-tcq22_e8/tokenizer.json --chat --prompt "Hello!" --steps 256
 ```
@@ -101,7 +102,7 @@ Or open the `.suc1` file and `tokenizer.json` in **SUC Studio** (macOS app: loca
 
 - Lossy compression: outputs differ from the original model (see KL / top-1); validate on your own tasks.
 - Runs only with the SUC runtime on Apple Silicon (Metal); not loadable by transformers, llama.cpp or MLX.
-- Batch 1 only; long-prompt prefill is slower than llama.cpp / ds4.
+- Batch 1 only; long-prompt prefill is slower than MLX in LM Studio.
 - Text only: vision and multi-token-prediction heads of the original are not included.
 - Single-seed measurements on one machine (Mac Studio M1 Ultra).
 

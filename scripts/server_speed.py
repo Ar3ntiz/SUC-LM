@@ -5,7 +5,8 @@ SUC C++ / ds4 speed rows):
 
   short   SHORT_PROMPT (frontier_measure.py generate), raw text, 256 greedy tokens;
   long    the 2048-token prompt (long_prompt_text: decoded first 2048 ids of experiments/perf/promessi_sposi_head.txt),
-          256 greedy tokens.
+          256 greedy tokens. --long-tokens N takes the first N ids of the same text instead (the 32,768-id SUC row,
+          with --gen 8); --other-tokens M sets the length of the unrelated request (default: same as the prompt).
 
 Per prompt: `warmup` untimed rounds, then `repeats` timed ones. LM Studio keeps prompt caches beyond the active slot
 (a 2048-token prompt repeated after an unrelated request still came back in ~19 ms), so with --reload CMD every round
@@ -47,10 +48,13 @@ sys.path.insert(0, str(REPO / "scripts"))
 LMS = Path("~/.lmstudio/bin/lms").expanduser()
 
 
-def _tokenizer(model_id: str, revision: str | None):
+def _tokenizer(model_id: str, revision: str | None, tokenizer_dir: str | None = None):
     from huggingface_hub import snapshot_download
     from mlx_lm.utils import load_tokenizer
 
+    if tokenizer_dir:   # a local folder with tokenizer.json (checkpoints without one, e.g. Qwen4)
+        d = str(Path(tokenizer_dir).expanduser())
+        return load_tokenizer(Path(d)), d
     d = snapshot_download(model_id, revision=revision, allow_patterns=["*.json", "*.txt", "*.model", "*.jinja"])
     return load_tokenizer(Path(d)), d
 
@@ -77,7 +81,7 @@ def measure(runner, prompt_text: str, other_text: str, n_ids: int, gen: int, war
         ct, pt = u.get("completion_tokens"), u.get("prompt_tokens")
         row = {"warmup": i < warmup, "ttft_s": r["ttft_s"], "prompt_tokens_server": pt, "prompt_ids": n_ids,
                "completion_tokens": ct, "chunks": r["chunks"], "finish_reason": r["finish_reason"],
-               "decode_s": dec_s, "wall_s": r["wall_s"], "server_stats": r["stats"], "reloaded": bool(reload),
+               "decode_s": dec_s, "wall_s": r["wall_s"], "text_head": r["text"][:600], "server_stats": r["stats"], "reloaded": bool(reload),
                "prefill_tok_s": (pt / r["ttft_s"]) if pt else None,
                # aggregate over the window first -> last text chunk; assumes the first chunk holds one token
                # (exact for one-token-per-chunk servers, an estimate otherwise): see decode_tok_s_definition
@@ -110,12 +114,15 @@ def main() -> int:
     ap.add_argument("--server-model", required=True, help="model id / identifier the server knows")
     ap.add_argument("--model-id", required=True, help="HF checkpoint (tokenizer; metadata model)")
     ap.add_argument("--revision")
+    ap.add_argument("--tokenizer-dir", help="local tokenizer folder instead of the HF snapshot of --model-id")
     ap.add_argument("--gguf", help="the GGUF file the server runs (fingerprint = model_hash)")
     ap.add_argument("--engine", default="lmstudio", help="free-text engine label (lmstudio-llama.cpp, lmstudio-mlx...)")
     ap.add_argument("--gen", type=int, default=256)
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--prompts", default="short,long")
+    ap.add_argument("--long-tokens", type=int, help="prompt ids of the long prompt (default: 2048)")
+    ap.add_argument("--other-tokens", type=int, help="long prompt: ids of the unrelated request (default: same length)")
     ap.add_argument("--reload", help="shell command run before every round (unload + load the model: cold caches)")
     ap.add_argument("--out-dir", default=str(REPO / "experiments" / "results"))
     a = ap.parse_args()
@@ -124,13 +131,17 @@ def main() -> int:
     from suc.evaluation.speed_prompts import LONG_PROMPT_FILE, LONG_PROMPT_TOKENS, SHORT_PROMPT, long_prompt_ids
     from suc.provenance import run_metadata, write_result
 
-    tok, tok_dir = _tokenizer(a.model_id, a.revision)
+    tok, tok_dir = _tokenizer(a.model_id, a.revision, a.tokenizer_dir)
     runner = OpenAIServerRunner(a.name, a.base_url, a.server_model, tok, info={"kind": "openai_server"})
     n_short = len(tok.encode(SHORT_PROMPT, add_special_tokens=False))
-    all_ids = long_prompt_ids(tok, 2 * LONG_PROMPT_TOKENS)
-    long_ids = long_prompt_ids(tok)
-    prompts = {"short": (SHORT_PROMPT, tok.decode(all_ids[LONG_PROMPT_TOKENS:LONG_PROMPT_TOKENS + n_short]), n_short),
-               "long": (tok.decode(long_ids), tok.decode(all_ids[LONG_PROMPT_TOKENS:]), len(long_ids))}
+    n_long = a.long_tokens or LONG_PROMPT_TOKENS
+    n_other = a.other_tokens or n_long
+    base = long_prompt_ids(tok, 2 * LONG_PROMPT_TOKENS)
+    long_ids = long_prompt_ids(tok, n_long)
+    # the unrelated request starts where the default prompt ends, so it never shares a prefix with the timed one
+    other_ids = long_prompt_ids(tok, LONG_PROMPT_TOKENS + n_other)[LONG_PROMPT_TOKENS:]
+    prompts = {"short": (SHORT_PROMPT, tok.decode(base[LONG_PROMPT_TOKENS:LONG_PROMPT_TOKENS + n_short]), n_short),
+               "long": (tok.decode(long_ids), tok.decode(other_ids), len(long_ids))}
     other = busy_processes()
     body = {"prompts": {}}
     for p in a.prompts.split(","):
@@ -145,7 +156,7 @@ def main() -> int:
         gguf, mh = {k: v for k, v in inv.items() if k != "metadata"}, inv["fingerprint"]
     config = {"name": a.name, "base_url": a.base_url, "server_model": a.server_model, "engine": a.engine,
               "gguf": a.gguf, "gen": a.gen, "warmup": a.warmup, "repeats": a.repeats, "prompts": a.prompts,
-              "reload": a.reload,
+              "reload": a.reload, "long_tokens": a.long_tokens, "other_tokens": a.other_tokens,
               "sampling": runner.info["sampling"]}
     dh = hashlib.sha256(SHORT_PROMPT.encode() + LONG_PROMPT_FILE.read_bytes()).hexdigest()
     md = run_metadata(model=a.model_id, model_revision=a.revision or "unknown", model_hash=mh, dataset_hash=dh,

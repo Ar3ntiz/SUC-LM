@@ -1,0 +1,20 @@
+# suite_hard20 (120 cases) for lmstudio-community/Qwen4-35B-A3B-MLX-4bit served by LM Studio, same suite / prompt
+# rendering (the BF16 checkpoint's tokenizer and chat template) / stops / budgets / graders as the SUC1 rows
+# (eval_chunk_qual_qwen4_side8.yaml). Greedy, /v1/completions. Studio: load the model as `suc-eval`, parallel 1.
+name: eval_hard20_qwen4_mlx4bit_lms
+seed: 12345
+output_dir: experiments/results
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+  local_path: /Volumes/models/LLM/Models/hf-hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+  role: target
+suite: experiments/eval/suite_hard20.json
+systems:
+  - name: lms_mlx4bit
+    kind: openai_server
+    base_url: http://127.0.0.1:1234
+    server_model: suc-eval
+think_reply_reserve: 256
+teacher_forced_positions: 0
+compare_to: null

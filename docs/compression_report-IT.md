@@ -86,6 +86,7 @@ ragionamento, contesto lungo), stessi prompt per ogni sistema; Qwen3.8 side8: ch
 | | MLX 4-bit, mlx-lm ³ | 17.2 | 0.081 | 74.8 | 753 (128 tok) | — · 1.5 s | — | — |
 | Qwen4-35B-A3B | **SUC1 side8** (chunk 64) | 31.49 | 0.061 | 53.9 | 91 · 0.16 s | 658 · 3.1 s | 589 | 105 |
 | | **SUC1 tcq22_e8** | 22.24 | 0.212 | 45.5 | 72 · 0.20 s | 633 · 3.3 s | 570 | 98 |
+| | MLX 4-bit, LM Studio ⁸ | 32.14 | 0.406 | 46.2 | 91 · 0.14 s | 867 · 2.4 s | 901 | 102 |
 | Qwen3.8-Flash-Next | **SUC1 side8** (chunk 64) | 96.32 | 0.060 | 28.3 | 55 · 0.27 s | 366 · 5.6 s | 219 | 100 |
 | | GGUF Q4, ds4 ⁵ | 177.28 | 0.061 | 33.6 | 47 · 0.31 s | — | 558 | 99 |
 | DeepSeek-V4-Flash | **SUC1 tcq** | 96.82 | 0.235 | 24.0 | 46 · 0.30 s | 182 · 11.3 s | 142 | 103 |
@@ -98,7 +99,7 @@ ragionamento, contesto lungo), stessi prompt per ogni sistema; Qwen3.8 side8: ch
 ³ Sessione storica di `suc perf` (2–8 ottobre): decode con contesto di 128 token, prefill a 128 token, TTFT a 2,048.
 ⁴ Mediana dell'hard suite. ⁵ Il GGUF tiene su disco una tabella n-gram BF16 da 102.4 GB; i suoi pesi in memoria sono 74.8 GB (SUC1:
 73.8 GB). ⁶ Ogni expert instradato mantenuto nel suo formato nativo MXFP4: il tetto di qualità. Righe ds4: commit del motore ds4
-`9139e2a`, esecuzioni del 6–7 ottobre (prefill lungo e hard suite: 11 ottobre); LM Studio: runtime llama.cpp 2.41.0, GGUF quantizzati localmente senza imatrix.
+`9139e2a`, esecuzioni del 6–7 ottobre (prefill lungo e hard suite: 11 ottobre); LM Studio: runtime llama.cpp 2.41.0, GGUF quantizzati localmente senza imatrix. ⁸ `lmstudio-community/Qwen4-35B-A3B-MLX-4bit`, vision tower inclusa, mlx-llm 1.16.0, 26 dicembre 2026; tempi presi dal client via HTTP, prefill lungo a 32k token sul testo condiviso; ≈ 32 GB in memoria (SUC1 side8 22.2 GB: tabelle n-gram lette dal file).
 
 **Risultati.**
 
@@ -106,15 +107,17 @@ ragionamento, contesto lungo), stessi prompt per ogni sistema; Qwen3.8 side8: ch
    1.7× / 3.3× rispetto ai loro file pubblicati FP8 / MXFP4). Ogni file scelto gira interamente in memoria entro 111 GB.
 2. **Qualità per bit.** SUC batte la KL di MLX / RTN 4-bit con meno bit ovunque quella baseline potesse girare (0.6B 0.092 vs
    0.190, 8B 0.049 vs 0.092, 30B-A3B 0.064 vs 0.081, Qwen3.8-Flash 0.064 vs 0.202); su 27B side8 dimezza la KL con
-   +0.36 bpp (0.023 a 4.87 vs 0.045 a 4.51) e anche il file base da 4.22 bpp la batte (0.031). GGUF Q4_K_M ha KL più
+   +0.36 bpp (0.023 a 4.87 vs 0.045 a 4.51) e anche il file base da 4.22 bpp la batte (0.031); su Qwen4-35B-A3B side8 ha 0.061 vs 0.406 del file MLX 4-bit di dimensione simile
+   (top-1 0.910 vs 0.774, PPL 7.59 vs 9.18, originale 7.54). Quel file porta a 4 bit anche piccoli moduli che SUC1 tiene in BF16 (mixer delle
+   hyper-connection, proiezione del QSA indexer); non è stato verificato se questo spieghi la differenza. GGUF Q4_K_M ha KL più
    bassa di SUC su 8B e 30B-A3B con ≈ 0.7 bpp in più (non su 0.6B; §6); a 2.5–2.7 bpp SUC tcq batte i GGUF a 2 bit della community della stessa dimensione (§5).
-3. **Decode** entro il 12 % del runtime GGUF più veloce, tranne Qwen3.8-Flash (−16 % vs ds4); 1.5–2.5× più veloce del
+3. **Decode** entro il 12 % del runtime GGUF più veloce, tranne Qwen3.8-Flash (−16 % vs ds4); 17 % più veloce di MLX 4-bit in LM Studio su Qwen4-35B-A3B; 1.5–2.5× più veloce del
    BF16 originale dove questo entra in memoria (§2).
 4. **Prefill / TTFT** è il punto debole: 1.2–1.7× più lento di ds4 e 3–4.5× più lento di llama.cpp / LM Studio
    sui prompt lunghi; TTFT 5.6–6.8 s a 2k sui modelli
-   Qwen3 contro 1.2–2.3 s di LM Studio. Il prefill a batch non è bit-identico al prefill per token (KL 0.0006–0.03, §1c).
+   Qwen3 contro 1.2–2.3 s di LM Studio; su Qwen4-35B-A3B MLX 4-bit è da 1.3× (2k) a 1.5× (32k) più veloce. Il prefill a batch non è bit-identico al prefill per token (KL 0.0006–0.03, §1c).
 5. **Risposte.** Hard suite da 120 casi: SUC rispetto al miglior concorrente da −3 a +6 domande, nessuna differenza appaiata significativa
-   (§7). La core suite da 30 casi è satura (29–30/30 per ogni file da 8B in su).
+   (§7; Qwen4 vs MLX 4-bit: side8 p = 0.63, tcq22_e8 p = 0.52). La core suite da 30 casi è satura (29–30/30 per ogni file da 8B in su).
 
 Fonti. Qualità: R:`20261002T202145Z_compress_qwen3_0.6b_final`, R:`20261002T191301Z_compress_qwen3_8b_final`,
 R:`20261007T230047Z_compress_qwen3.8_27b_side8`, R:`20261002T212215Z_compress_qwen3_30b_a3b_final`,
@@ -138,6 +141,10 @@ R:`20261222T201821Z_gen_cpp_qwen4_35b_a3b_tcq22e8_trained_long2k_r2`,
 R:`20261222T201832Z_gen_cpp_qwen4_35b_a3b_tcq22e8_trained_long2k_r3`,
 R:`20261222T202113Z_gen_cpp_recheck_8k_a`,
 R:`20261222T202238Z_gen_cpp_recheck_32k`.
+Qwen4 MLX 4-bit: R:`20261226T011324Z_mlxvlm_kl_qwen4_35b_a3b_mlx4bit` (motore mlx-vlm di LM Studio),
+R:`20261226T005749Z_mlx_kl_qwen4_35b_a3b_mlx4bit` (stessi pesi nella classe di modello SUC: KL 0.400), R:`20261226T005022Z_cpp_kl_qwen4_35b_a3b_side8_mlxref_control` (side8 sul riferimento rigenerato: 0.0615);
+R:`20261226T045007Z_server_speed_lms_qwen4_35b_a3b_mlx4bit_clean`, R:`20261226T045310Z_server_speed_lms_qwen4_35b_a3b_mlx4bit_long32k_clean` (velocità, ripetuta a macchina libera);
+R:`20261226T014023Z_eval_hard20_qwen4_mlx4bit_lms` (hard suite).
 
 ### 1b. Decode C++, build attuale
 

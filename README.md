@@ -91,6 +91,7 @@ reasoning, long context), same prompts for every system; Qwen3.8 side8: chunk 64
 | | MLX 4-bit, mlx-lm ³ | 17.2 | 0.081 | 74.8 | 753 (128 tok) | — · 1.5 s | — | — |
 | Qwen4-35B-A3B | **SUC1 side8** (chunk 64) | 31.49 | 0.061 | 53.9 | 91 · 0.16 s | 658 · 3.1 s | 589 | 105 |
 | | **SUC1 tcq22_e8** | 22.24 | 0.212 | 45.5 | 72 · 0.20 s | 633 · 3.3 s | 570 | 98 |
+| | MLX 4-bit, LM Studio ⁸ | 32.14 | 0.406 | 46.2 | 91 · 0.14 s | 867 · 2.4 s | 901 | 102 |
 | Qwen3.8-Flash-Next | **SUC1 side8** (chunk 64) | 96.32 | 0.060 | 28.3 | 55 · 0.27 s | 366 · 5.6 s | 219 | 100 |
 | | GGUF Q4, ds4 ⁵ | 177.28 | 0.061 | 33.6 | 47 · 0.31 s | — | 558 | 99 |
 | DeepSeek-V4-Flash | **SUC1 tcq** | 96.82 | 0.235 | 24.0 | 46 · 0.30 s | 182 · 11.3 s | 142 | 103 |
@@ -103,19 +104,19 @@ reasoning, long context), same prompts for every system; Qwen3.8 side8: chunk 64
 ³ Historical `suc perf` session (October 2–8): decode at a 128-token context, prefill at 128 tokens, TTFT at 2,048.
 ⁴ Hard-suite median. ⁵ The GGUF keeps a 102.4-GB BF16 n-gram table on disk; its weights in memory are 74.8 GB (SUC1:
 73.8 GB). ⁶ Every routed expert kept in its native MXFP4 format: the quality ceiling. ds4 rows: ds4 engine commit
-`9139e2a`, runs of October 6–7 (long prefill and hard suite: October 11); LM Studio: llama.cpp runtime 2.41.0, GGUFs quantized locally without imatrix.
+`9139e2a`, runs of October 6–7 (long prefill and hard suite: October 11); LM Studio: llama.cpp runtime 2.41.0, GGUFs quantized locally without imatrix. ⁸ `lmstudio-community/Qwen4-35B-A3B-MLX-4bit`, vision tower included, mlx-llm 1.16.0, 26 December 2026; timed by the client over HTTP, long prefill at 32k tokens on the shared text; ≈ 32 GB in memory (SUC1 side8 22.2 GB: n-gram tables read from the file).
 
 **Reading the tables.**
 
 - **Quality per bit.** On the Qwen3 models SUC beats MLX 4-bit KL with fewer bits (8B 0.049 vs 0.092; 30B-A3B 0.064
   vs 0.081); on 27B side8 halves the KL at +0.36 bpp (0.023 at 4.87 vs 0.045 at 4.51) and the 4.22-bpp base file also
-  beats it (0.031). GGUF Q4_K_M has lower KL than SUC on 8B and 30B-A3B at ≈ 0.7 bpp more (not on 0.6B). At 2.5–2.7 bpp SUC
+  beats it (0.031); on Qwen4-35B-A3B side8 has 0.061 vs 0.406 for the MLX 4-bit file of about the same size ⁸. GGUF Q4_K_M has lower KL than SUC on 8B and 30B-A3B at ≈ 0.7 bpp more (not on 0.6B). At 2.5–2.7 bpp SUC
   diverges less than the community 2-bit GGUFs of the same size (DeepSeek 0.235 vs 0.296, GLM 0.307 vs 0.456).
 - **Decode** is within 12 % of the fastest GGUF runtime on 8B, 30B-A3B, DeepSeek and GLM, faster than the 8-bit
-  files on Qwen3.8-27B (on par with MLX 4-bit), 16 % slower than ds4 on Qwen3.8-Flash-Next; MLX 4-bit decoded 8B
+  files on Qwen3.8-27B (on par with MLX 4-bit), 16 % slower than ds4 on Qwen3.8-Flash-Next, 17 % faster than MLX 4-bit in LM Studio on Qwen4-35B-A3B; MLX 4-bit decoded 8B
   26 % faster in the historical session.
 - **Prefill** is where SUC loses: 1.2–1.7× slower than ds4 and 3–4.5× slower than llama.cpp / LM Studio on long prompts (TTFT at 2k: 5.6–6.8 s vs 1.2–2.3 s
-  on the Qwen3 models). Qwen3.8-Flash and DeepSeek reach about 60 % of ds4's long-prompt rate, GLM 80 %.
+  on the Qwen3 models). Qwen3.8-Flash and DeepSeek reach about 60 % of ds4's long-prompt rate, GLM 80 %; on Qwen4-35B-A3B MLX 4-bit reads prompts 1.3× (2k) to 1.5× (32k) faster.
 - **Answers.** On the 120-question hard suite no paired difference is significant (SUC vs the best competitor: −3 to
   +6 questions).
 - **Memory.** Every file fits the 111-GB budget of the Studio and runs fully in memory; the 155-GB DeepSeek V3 and the
